@@ -1,0 +1,25 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env.local
+frontend/.env.*.local
+!frontend/.env.local.example
+
+# Dependencies and build output
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+coverage/
+
+# Local database, WhatsApp session, backups, uploads, and logs
+backend/data/
+backend/.wwebjs_cache/
+*.log
+
+# Operating system / editor files
+.DS_Store
+Thumbs.db
+.vscode/
