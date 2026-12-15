@@ -1,4 +1,4 @@
-const { getDb, getSetting } = require('../db/database');
+const { getDb, getSetting, runTransaction } = require('../db/postgres');
 const { normalizePhone } = require('../utils/phone');
 const safetyService = require('./safetyService');
 const queueService = require('./queueService');
@@ -69,72 +69,87 @@ function matchesRule(rule, text) {
  * 3) Only replies automatically if contact is explicitly opted-in & not blacklisted
  * 4) Applies welcome, business-hours, and keyword auto-reply rules with cooldowns
  */
-function handleInboundMessage(inbound) {
+async function handleInboundMessage(inbound) {
   const phone = normalizePhone(inbound.from);
   if (!phone) return;
 
   const db = getDb();
   const body = String(inbound.body || '').trim();
-  const contact = db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
+  const contact = await db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
 
-  db.prepare(
-    `INSERT INTO message_history (
-      direction, contact_id, phone, contact_name, message_type, body, status, whatsapp_message_id
-    ) VALUES ('inbound', ?, ?, ?, 'inbound', ?, 'received', ?)`
-  ).run(contact?.id || null, phone, contact?.name || '', body, inbound.id || '');
+  if (!inbound.alreadyRecorded) {
+    await db.prepare(
+      `INSERT INTO message_history (
+        direction, contact_id, phone, contact_name, message_type, body, status, whatsapp_message_id
+      ) VALUES ('inbound', ?, ?, ?, 'inbound', ?, 'received', ?)`
+    ).run(contact?.id || null, phone, contact?.name || '', body, inbound.id || '');
+  }
 
   emitStatsUpdate();
 
   // 1. Handle opt-out / opt-in compliance keywords first
-  const optResult = safetyService.handleInboundOptKeywords(phone, body);
-  if (optResult.action === 'opted_out') {
-    return;
+  let updatedContact;
+  const inboundPolicy = await getSetting('automation_inbound_policy');
+  await runTransaction(async () => {
+    await db.prepare('SELECT id FROM contacts WHERE phone = ? FOR UPDATE').get(phone);
+    const optResult = await safetyService.handleInboundOptKeywords(phone, body);
+    if (optResult.action === 'opted_out') return;
+
+    updatedContact = await db.prepare('SELECT * FROM contacts WHERE phone = ? FOR UPDATE').get(phone);
+    if (!updatedContact && inboundPolicy?.reply_to_unregistered_inbound) {
+      await db.prepare(
+        `INSERT INTO contacts (name, phone, opt_in_status, opt_in_source)
+         VALUES (?, ?, 'pending', 'inbound_inquiry')
+         ON CONFLICT (phone) DO NOTHING`
+      ).run(`Customer ${phone.slice(-4)}`, phone);
+      updatedContact = await db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
+    }
+  });
+  if (!updatedContact) {
+    const optOut = await db
+      .prepare('SELECT opt_in_status FROM contacts WHERE phone = ?')
+      .get(phone);
+    if (optOut?.opt_in_status === 'opted_out') return;
   }
 
-  // Re-fetch contact after possible opt-in
-  let updatedContact = db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
-  const inboundPolicy = getSetting('automation_inbound_policy');
-
-  // If admin enabled inbound customer inquiry auto-reply, register unknown senders as 'pending'
-  // (eligible ONLY for inbound support auto-replies, NOT for outbound marketing campaigns)
-  if (!updatedContact && inboundPolicy?.reply_to_unregistered_inbound) {
-    db.prepare(
-      `INSERT OR IGNORE INTO contacts (name, phone, opt_in_status, opt_in_source)
-       VALUES (?, ?, 'pending', 'inbound_inquiry')`
-    ).run(`Customer ${phone.slice(-4)}`, phone);
-    updatedContact = db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
-  }
-
-  const consent = safetyService.checkContactConsent(updatedContact || phone, {
+  const consent = await safetyService.checkContactConsent(updatedContact || phone, {
     allowInboundInquiry: true
   });
   if (!consent.allowed) {
-    logActivity('info', 'automation', `Skipped auto-reply for ${phone}: ${consent.reason}`);
+    await logActivity('info', 'automation', `Skipped auto-reply for ${phone}: ${consent.reason}`);
     return;
   }
 
-  const safetyState = safetyService.getSafetyState();
+  const safetyState = await safetyService.getSafetyState();
   if (safetyState.is_halted) {
     return;
   }
 
   // 2. Welcome message (first time only for opted-in contact)
-  const welcomeCfg = getSetting('automation_welcome');
+  const welcomeCfg = await getSetting('automation_welcome');
   if (welcomeCfg?.enabled && !updatedContact.welcomed_at && welcomeCfg.message) {
-    const res = queueService.enqueueMessage({
-      contactId: updatedContact.id,
-      phone: updatedContact.phone,
-      messageType: 'welcome',
-      body: welcomeCfg.message
+    const res = await runTransaction(async () => {
+      const current = await db.prepare('SELECT welcomed_at FROM contacts WHERE id = ? FOR UPDATE').get(updatedContact.id);
+      if (current.welcomed_at) return { queued: false };
+      const queued = await queueService.enqueueMessage({
+        contactId: updatedContact.id,
+        phone: updatedContact.phone,
+        messageType: 'welcome',
+        body: welcomeCfg.message,
+        sourceEventId: inbound.id || null
+      });
+      if (queued.queued) {
+        await db.prepare(`UPDATE contacts SET welcomed_at = datetime('now') WHERE id = ?`).run(updatedContact.id);
+      }
+      return queued;
     });
     if (res.queued) {
-      db.prepare(`UPDATE contacts SET welcomed_at = datetime('now') WHERE id = ?`).run(updatedContact.id);
-      logActivity('info', 'automation', `Queued welcome message for ${updatedContact.phone}`);
+      await logActivity('info', 'automation', `Queued welcome message for ${updatedContact.phone}`);
     }
   }
 
   // 3. Business-hours check
-  const bhCfg = getSetting('automation_business_hours');
+  const bhCfg = await getSetting('automation_business_hours');
   if (bhCfg?.enabled && !isWithinBusinessHours(bhCfg)) {
     const cooldownMins = Math.max(Number(bhCfg.cooldown_minutes) || 120, 15);
     const lastAfterHours = updatedContact.last_after_hours_reply_at
@@ -143,51 +158,62 @@ function handleInboundMessage(inbound) {
     const elapsedMins = (Date.now() - lastAfterHours) / 60000;
 
     if (!lastAfterHours || elapsedMins >= cooldownMins) {
-      const res = queueService.enqueueMessage({
-        contactId: updatedContact.id,
-        phone: updatedContact.phone,
-        messageType: 'after_hours',
-        body: bhCfg.after_hours_message,
-        skipDuplicateCheck: true
+      const res = await runTransaction(async () => {
+        const current = await db
+          .prepare('SELECT last_after_hours_reply_at FROM contacts WHERE id = ? FOR UPDATE')
+          .get(updatedContact.id);
+        const latest = current?.last_after_hours_reply_at
+          ? Date.parse(current.last_after_hours_reply_at.replace(' ', 'T') + 'Z')
+          : 0;
+        if (latest && (Date.now() - latest) / 60000 < cooldownMins) return { queued: false };
+        const queued = await queueService.enqueueMessage({
+          contactId: updatedContact.id,
+          phone: updatedContact.phone,
+          messageType: 'after_hours',
+          body: bhCfg.after_hours_message,
+          skipDuplicateCheck: true,
+          sourceEventId: inbound.id || null
+        });
+        if (queued.queued) {
+          await db.prepare(`UPDATE contacts SET last_after_hours_reply_at = datetime('now') WHERE id = ?`)
+            .run(updatedContact.id);
+        }
+        return queued;
       });
       if (res.queued) {
-        db.prepare(`UPDATE contacts SET last_after_hours_reply_at = datetime('now') WHERE id = ?`).run(
-          updatedContact.id
-        );
-        logActivity('info', 'automation', `Queued business-hours auto-reply for ${updatedContact.phone}`);
+        await logActivity('info', 'automation', `Queued business-hours auto-reply for ${updatedContact.phone}`);
       }
     }
     return;
   }
 
   if (config.geminiApiKey) {
-    return aiChatService
-      .generateReply({ ownerKey: `whatsapp:${phone}`, message: body })
-      .then(({ reply }) => {
-        const result = queueService.enqueueMessage({
+    try {
+      const { reply } = await aiChatService.generateReply({ ownerKey: `whatsapp:${phone}`, message: body });
+      const result = await queueService.enqueueMessage({
           contactId: updatedContact.id,
           phone: updatedContact.phone,
           messageType: 'auto_reply',
           body: reply,
-          skipDuplicateCheck: true
+          skipDuplicateCheck: true,
+          sourceEventId: inbound.id || null
         });
-        if (result.queued) {
-          logActivity('info', 'automation', 'Queued AI customer service reply');
-        }
-        return result;
-      })
-      .catch(() => {
-        logActivity('error', 'ai', 'AI reply failed; existing keyword automation will be used');
-        return enqueueMatchingAutomationReply(db, updatedContact, body);
-      });
+      if (result.queued) {
+        await logActivity('info', 'automation', 'Queued AI customer service reply');
+      }
+      return result;
+    } catch (error) {
+      await logActivity('error', 'ai', `AI reply failed; existing keyword automation will be used: ${error.message}`);
+      return enqueueMatchingAutomationReply(db, updatedContact, body, inbound.id || null);
+    }
   }
 
-  return enqueueMatchingAutomationReply(db, updatedContact, body);
+  return enqueueMatchingAutomationReply(db, updatedContact, body, inbound.id || null);
 }
 
-function enqueueMatchingAutomationReply(db, updatedContact, body) {
+async function enqueueMatchingAutomationReply(db, updatedContact, body, sourceEventId) {
   // Keyword / inquiry / support automation rules
-  const rules = db
+  const rules = await db
     .prepare(
       `SELECT r.*, t.media_type, t.media_path, t.media_filename
        FROM automation_rules r
@@ -200,39 +226,41 @@ function enqueueMatchingAutomationReply(db, updatedContact, body) {
   for (const rule of rules) {
     if (!matchesRule(rule, body)) continue;
 
-    // Check per-rule cooldown for this phone
-    const cooldownRow = db
-      .prepare('SELECT last_triggered_at FROM automation_cooldowns WHERE rule_id = ? AND contact_phone = ?')
-      .get(rule.id, updatedContact.phone);
-
-    if (cooldownRow) {
-      const lastMs = Date.parse(cooldownRow.last_triggered_at.replace(' ', 'T') + 'Z');
-      const minsSince = (Date.now() - lastMs) / 60000;
-      if (minsSince < (rule.cooldown_minutes || 30)) {
-        continue;
+    const res = await runTransaction(async () => {
+      const cooldownRow = await db
+        .prepare('SELECT last_triggered_at FROM automation_cooldowns WHERE rule_id = ? AND contact_phone = ? FOR UPDATE')
+        .get(rule.id, updatedContact.phone);
+      if (cooldownRow) {
+        const lastMs = Date.parse(cooldownRow.last_triggered_at.replace(' ', 'T') + 'Z');
+        if ((Date.now() - lastMs) / 60000 < (rule.cooldown_minutes || 30)) {
+          return { queued: false };
+        }
       }
-    }
 
-    const res = queueService.enqueueMessage({
-      contactId: updatedContact.id,
-      phone: updatedContact.phone,
-      messageType: 'auto_reply',
-      body: rule.response_template,
-      mediaType: rule.media_type || 'none',
-      mediaPath: rule.media_path || '',
-      mediaFilename: rule.media_filename || '',
-      skipDuplicateCheck: true
+      const queued = await queueService.enqueueMessage({
+        contactId: updatedContact.id,
+        phone: updatedContact.phone,
+        messageType: 'auto_reply',
+        body: rule.response_template,
+        mediaType: rule.media_type || 'none',
+        mediaPath: rule.media_path || '',
+        mediaFilename: rule.media_filename || '',
+        skipDuplicateCheck: true,
+        sourceEventId: sourceEventId || null
+      });
+      if (queued.queued) {
+        await db.prepare(
+          `INSERT INTO automation_cooldowns (rule_id, contact_phone, last_triggered_at)
+           VALUES (?, ?, datetime('now'))
+           ON CONFLICT(rule_id, contact_phone) DO UPDATE SET last_triggered_at = datetime('now')`
+        ).run(rule.id, updatedContact.phone);
+        await db.prepare('UPDATE automation_rules SET hit_count = hit_count + 1 WHERE id = ?').run(rule.id);
+      }
+      return queued;
     });
 
     if (res.queued) {
-      db.prepare(
-        `INSERT INTO automation_cooldowns (rule_id, contact_phone, last_triggered_at)
-         VALUES (?, ?, datetime('now'))
-         ON CONFLICT(rule_id, contact_phone) DO UPDATE SET last_triggered_at = datetime('now')`
-      ).run(rule.id, updatedContact.phone);
-
-      db.prepare('UPDATE automation_rules SET hit_count = hit_count + 1 WHERE id = ?').run(rule.id);
-      logActivity('info', 'automation', `Triggered rule "${rule.name}" for ${updatedContact.phone}`);
+      await logActivity('info', 'automation', `Triggered rule "${rule.name}" for ${updatedContact.phone}`);
     }
     break; // One auto-reply per inbound message to avoid spam
   }
@@ -242,7 +270,7 @@ function enqueueMatchingAutomationReply(db, updatedContact, body) {
  * Triggers a transactional automation notification (Order Confirmation, Appointment Reminder, Support Update)
  * strictly for explicitly opted-in contacts.
  */
-function triggerTransactionalMessage({
+async function triggerTransactionalMessage({
   contactId = null,
   phone,
   type,
@@ -258,7 +286,7 @@ function triggerTransactionalMessage({
   let mediaFilename = '';
 
   if (templateId) {
-    const tpl = db.prepare('SELECT * FROM templates WHERE id = ?').get(templateId);
+    const tpl = await db.prepare('SELECT * FROM templates WHERE id = ?').get(templateId);
     if (!tpl) throw new Error('Template not found');
     body = tpl.content;
     mediaType = tpl.media_type;
@@ -270,7 +298,7 @@ function triggerTransactionalMessage({
       appointment_reminder: 'appointment_reminder',
       support: 'support'
     };
-    const tpl = db
+    const tpl = await db
       .prepare('SELECT * FROM templates WHERE category = ? ORDER BY id ASC LIMIT 1')
       .get(categoryMap[type] || 'general');
     if (tpl) {

@@ -1,6 +1,6 @@
 const express = require('express');
 const { z } = require('zod');
-const { getDb } = require('../db/database');
+const { getDb } = require('../db/postgres');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const safetyService = require('../services/safetyService');
 const backupService = require('../services/backupService');
@@ -10,10 +10,10 @@ const { getWhatsAppProvider } = require('../whatsapp');
 const router = express.Router();
 router.use(requireAuth);
 
-router.get('/dashboard-stats', (_req, res) => {
+router.get('/dashboard-stats', async (_req, res) => {
   const db = getDb();
 
-  const contactStats = db
+  const contactStats = await db
     .prepare(
       `SELECT
         COUNT(*) AS total,
@@ -24,7 +24,7 @@ router.get('/dashboard-stats', (_req, res) => {
     )
     .get();
 
-  const messageStats = db
+  const messageStats = await db
     .prepare(
       `SELECT
         SUM(CASE WHEN direction = 'outbound' AND status = 'sent' THEN 1 ELSE 0 END) AS total_sent,
@@ -34,7 +34,7 @@ router.get('/dashboard-stats', (_req, res) => {
     )
     .get();
 
-  const queueStats = db
+  const queueStats = await db
     .prepare(
       `SELECT
         SUM(CASE WHEN status IN ('pending', 'processing', 'paused') THEN 1 ELSE 0 END) AS pending_queue
@@ -46,17 +46,17 @@ router.get('/dashboard-stats', (_req, res) => {
     contacts: contactStats,
     messages: messageStats,
     pendingQueue: queueStats.pending_queue || 0,
-    quota: safetyService.getQuotaUsage(),
-    safety: safetyService.getSafetyState(),
+    quota: await safetyService.getQuotaUsage(),
+    safety: await safetyService.getSafetyState(),
     whatsapp: getWhatsAppProvider().getStatus()
   });
 });
 
-router.get('/overview', (_req, res) => {
-  res.json(safetyService.getSafetyOverview());
+router.get('/overview', async (_req, res) => {
+  res.json(await safetyService.getSafetyOverview());
 });
 
-router.put('/limits', requireAdmin, (req, res) => {
+router.put('/limits', requireAdmin, async (req, res) => {
   const schema = z.object({
     daily_limit: z.coerce.number().int().optional(),
     hourly_limit: z.coerce.number().int().optional(),
@@ -71,11 +71,11 @@ router.put('/limits', requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Invalid safety limit values' });
   }
 
-  const updated = safetyService.updateSafetyLimits(parsed.data);
+  const updated = await safetyService.updateSafetyLimits(parsed.data);
   res.json({ limits: updated, bounds: safetyService.SAFETY_BOUNDS });
 });
 
-router.post('/resolve', requireAdmin, (req, res) => {
+router.post('/resolve', requireAdmin, async (req, res) => {
   const schema = z.object({
     resolutionNotes: z.string().trim().min(5, 'Provide at least 5 characters explaining review outcome'),
     resumeQueue: z.boolean().optional().default(false)
@@ -87,7 +87,7 @@ router.post('/resolve', requireAdmin, (req, res) => {
   }
 
   try {
-    const state = safetyService.resolveSafetyHalt(
+    const state = await safetyService.resolveSafetyHalt(
       req.user.id,
       parsed.data.resolutionNotes,
       parsed.data.resumeQueue
@@ -98,30 +98,30 @@ router.post('/resolve', requireAdmin, (req, res) => {
   }
 });
 
-router.get('/activities', (req, res) => {
+router.get('/activities', async (req, res) => {
   const { limit = '60', level = '' } = req.query;
   res.json({
-    activities: getRecentActivities(limit, level || null)
+    activities: await getRecentActivities(limit, level || null)
   });
 });
 
-router.get('/backups', requireAdmin, (_req, res) => {
-  res.json({ backups: backupService.listBackups() });
+router.get('/backups', requireAdmin, async (_req, res) => {
+  res.json({ backups: await backupService.listBackups() });
 });
 
-router.post('/backups', requireAdmin, (_req, res) => {
+router.post('/backups', requireAdmin, async (_req, res) => {
   try {
-    const backup = backupService.createBackup('manual');
-    res.status(201).json({ backup, backups: backupService.listBackups() });
+    const backup = await backupService.createBackup('manual');
+    res.status(201).json({ backup, backups: await backupService.listBackups() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/backups/:filename', requireAdmin, (req, res) => {
-  const filePath = backupService.getBackupFilePath(req.params.filename);
-  if (!filePath) return res.status(404).json({ error: 'Backup not found' });
-  res.download(filePath);
+router.get('/backups/:filename', requireAdmin, async (req, res) => {
+  const backup = await backupService.getBackupDownload(req.params.filename);
+  if (!backup) return res.status(404).json({ error: 'Backup not found' });
+  res.redirect(302, backup.url);
 });
 
 module.exports = router;

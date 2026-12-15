@@ -1,0 +1,493 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                Int              @id @default(autoincrement())
+  username          String           @unique @db.VarChar(40)
+  email             String           @unique @db.VarChar(254)
+  passwordHash      String           @map("password_hash") @db.VarChar(255)
+  role              String           @default("admin") @db.VarChar(32)
+  createdAt         DateTime         @default(now()) @map("created_at") @db.DateTime(3)
+  lastLoginAt       DateTime?        @map("last_login_at") @db.DateTime(3)
+  campaigns         Campaign[]
+  safetyReviews     SafetyState[]    @relation("SafetyReviewer")
+  safetyResolutions SafetyIncident[] @relation("IncidentResolver")
+  activityLogs      ActivityLog[]
+  aiConversations   AIConversation[]
+  consentEvents     ConsentEvent[]
+  uploadedMedia     MediaAsset[]
+  backups           BackupArtifact[]
+
+  @@map("users")
+}
+
+model Setting {
+  key       String   @id @db.VarChar(191)
+  value     String   @db.LongText
+  updatedAt DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@map("settings")
+}
+
+model Contact {
+  id                    Int                  @id @default(autoincrement())
+  name                  String               @db.VarChar(191)
+  phone                 String               @unique @db.VarChar(32)
+  email                 String               @default("") @db.VarChar(254)
+  tags                  Json
+  customFields          Json                 @map("custom_fields")
+  optInStatus           String               @default("pending") @map("opt_in_status") @db.VarChar(24)
+  optInSource           String               @default("") @map("opt_in_source") @db.VarChar(191)
+  optInAt               DateTime?            @map("opt_in_at") @db.DateTime(3)
+  optOutAt              DateTime?            @map("opt_out_at") @db.DateTime(3)
+  blacklisted           Boolean              @default(false)
+  blacklistReason       String               @default("") @map("blacklist_reason") @db.VarChar(500)
+  notes                 String               @default("") @db.VarChar(2048)
+  welcomedAt            DateTime?            @map("welcomed_at") @db.DateTime(3)
+  lastAfterHoursReplyAt DateTime?            @map("last_after_hours_reply_at") @db.DateTime(3)
+  createdAt             DateTime             @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt             DateTime             @updatedAt @map("updated_at") @db.DateTime(3)
+  groups                ContactGroupMember[]
+  queueItems            MessageQueue[]
+  messageHistory        MessageHistory[]
+  automationCooldowns   AutomationCooldown[]
+  consentEvents         ConsentEvent[]
+
+  @@index([optInStatus, blacklisted])
+  @@index([createdAt])
+  @@map("contacts")
+}
+
+model ContactGroup {
+  id          Int                  @id @default(autoincrement())
+  name        String               @unique @db.VarChar(191)
+  description String               @default("") @db.VarChar(2048)
+  createdAt   DateTime             @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt   DateTime             @updatedAt @map("updated_at") @db.DateTime(3)
+  members     ContactGroupMember[]
+
+  @@map("contact_groups")
+}
+
+model ContactGroupMember {
+  groupId   Int          @map("group_id")
+  contactId Int          @map("contact_id")
+  addedAt   DateTime     @default(now()) @map("added_at") @db.DateTime(3)
+  group     ContactGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  contact   Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@id([groupId, contactId])
+  @@index([contactId])
+  @@map("group_members")
+}
+
+model ConsentEvent {
+  id        Int      @id @default(autoincrement())
+  contactId Int      @map("contact_id")
+  userId    Int?     @map("user_id")
+  status    String   @db.VarChar(24)
+  source    String   @default("") @db.VarChar(191)
+  details   Json?
+  createdAt DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  contact   Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([contactId, createdAt])
+  @@index([status, createdAt])
+  @@map("consent_events")
+}
+
+model Template {
+  id            Int              @id @default(autoincrement())
+  name          String           @unique @db.VarChar(191)
+  category      String           @default("general") @db.VarChar(64)
+  content       String           @db.LongText
+  mediaType     String           @default("none") @map("media_type") @db.VarChar(24)
+  mediaPath     String           @default("") @map("media_path") @db.VarChar(1024)
+  mediaFilename String           @default("") @map("media_filename") @db.VarChar(255)
+  mediaAssetId  Int?             @map("media_asset_id")
+  createdAt     DateTime         @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt     DateTime         @updatedAt @map("updated_at") @db.DateTime(3)
+  campaigns     Campaign[]
+  rules         AutomationRule[]
+  mediaAsset    MediaAsset?      @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
+
+  @@map("templates")
+}
+
+model Campaign {
+  id              Int              @id @default(autoincrement())
+  name            String           @db.VarChar(191)
+  templateId      Int?             @map("template_id")
+  mediaAssetId    Int?             @map("media_asset_id")
+  messageBody     String           @map("message_body") @db.LongText
+  mediaType       String           @default("none") @map("media_type") @db.VarChar(24)
+  mediaPath       String           @default("") @map("media_path") @db.VarChar(1024)
+  mediaFilename   String           @default("") @map("media_filename") @db.VarChar(255)
+  targetType      String           @default("contacts") @map("target_type") @db.VarChar(24)
+  targetIds       Json             @map("target_ids")
+  status          String           @default("draft") @db.VarChar(32)
+  scheduledAt     DateTime?        @map("scheduled_at") @db.DateTime(3)
+  totalRecipients Int              @default(0) @map("total_recipients")
+  sentCount       Int              @default(0) @map("sent_count")
+  failedCount     Int              @default(0) @map("failed_count")
+  skippedCount    Int              @default(0) @map("skipped_count")
+  createdById     Int?             @map("created_by")
+  createdAt       DateTime         @default(now()) @map("created_at") @db.DateTime(3)
+  startedAt       DateTime?        @map("started_at") @db.DateTime(3)
+  completedAt     DateTime?        @map("completed_at") @db.DateTime(3)
+  template        Template?        @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  mediaAsset      MediaAsset?      @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
+  createdBy       User?            @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  queueItems      MessageQueue[]
+  messageHistory  MessageHistory[]
+
+  @@index([status, scheduledAt])
+  @@index([createdById, createdAt])
+  @@map("campaigns")
+}
+
+model MessageQueue {
+  id                Int              @id @default(autoincrement())
+  campaignId        Int?             @map("campaign_id")
+  contactId         Int?             @map("contact_id")
+  mediaAssetId      Int?             @map("media_asset_id")
+  recipientPhone    String           @map("recipient_phone") @db.VarChar(32)
+  recipientName     String           @default("") @map("recipient_name") @db.VarChar(191)
+  messageType       String           @default("manual") @map("message_type") @db.VarChar(64)
+  body              String           @db.LongText
+  mediaType         String           @default("none") @map("media_type") @db.VarChar(24)
+  mediaPath         String           @default("") @map("media_path") @db.VarChar(1024)
+  mediaFilename     String           @default("") @map("media_filename") @db.VarChar(255)
+  dedupeKey         String?          @map("dedupe_key") @db.VarChar(191)
+  idempotencyKey    String?          @unique @map("idempotency_key") @db.VarChar(191)
+  sourceEventId     String?          @map("source_event_id") @db.VarChar(191)
+  status            String           @default("pending") @db.VarChar(24)
+  attempts          Int              @default(0)
+  maxAttempts       Int              @default(2) @map("max_attempts")
+  scheduledAt       DateTime         @default(now()) @map("scheduled_at") @db.DateTime(3)
+  sentAt            DateTime?        @map("sent_at") @db.DateTime(3)
+  errorMessage      String           @default("") @map("error_message") @db.VarChar(2048)
+  whatsappMessageId String           @default("") @map("whatsapp_message_id") @db.VarChar(191)
+  createdAt         DateTime         @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt         DateTime         @updatedAt @map("updated_at") @db.DateTime(3)
+  campaign          Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  contact           Contact?         @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  mediaAsset        MediaAsset?      @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
+  history           MessageHistory[]
+
+  @@index([status, scheduledAt])
+  @@index([campaignId, status])
+  @@index([dedupeKey])
+  @@index([sourceEventId, messageType])
+  @@map("message_queue")
+}
+
+model MessageHistory {
+  id                Int                   @id @default(autoincrement())
+  direction         String                @db.VarChar(16)
+  contactId         Int?                  @map("contact_id")
+  campaignId        Int?                  @map("campaign_id")
+  queueId           Int?                  @map("queue_id")
+  phone             String                @db.VarChar(32)
+  contactName       String                @default("") @map("contact_name") @db.VarChar(191)
+  messageType       String                @default("manual") @map("message_type") @db.VarChar(64)
+  body              String                @db.LongText
+  mediaType         String                @default("none") @map("media_type") @db.VarChar(24)
+  mediaAssetId      Int?                  @map("media_asset_id")
+  mediaFilename     String                @default("") @map("media_filename") @db.VarChar(255)
+  status            String                @db.VarChar(32)
+  errorMessage      String                @default("") @map("error_message") @db.VarChar(2048)
+  whatsappMessageId String                @default("") @map("whatsapp_message_id") @db.VarChar(191)
+  createdAt         DateTime              @default(now()) @map("created_at") @db.DateTime(3)
+  contact           Contact?              @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  campaign          Campaign?             @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  queue             MessageQueue?         @relation(fields: [queueId], references: [id], onDelete: SetNull)
+  mediaAsset        MediaAsset?           @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
+  inboundEvent      WhatsAppInboundEvent?
+
+  @@index([createdAt])
+  @@index([phone, createdAt])
+  @@index([direction, status, createdAt])
+  @@map("message_history")
+}
+
+model AIConversation {
+  id         Int         @id @default(autoincrement())
+  provider   String      @default("dashboard") @db.VarChar(32)
+  externalId String      @map("external_id") @db.VarChar(191)
+  userId     Int?        @map("user_id")
+  createdAt  DateTime    @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt  DateTime    @updatedAt @map("updated_at") @db.DateTime(3)
+  user       User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  messages   AIMessage[]
+
+  @@unique([provider, externalId])
+  @@index([userId, updatedAt])
+  @@map("ai_conversations")
+}
+
+model AIMessage {
+  id             Int            @id @default(autoincrement())
+  conversationId Int            @map("conversation_id")
+  sourceEventId  String?        @unique @map("source_event_id") @db.VarChar(191)
+  role           String         @db.VarChar(24)
+  content        String         @db.LongText
+  createdAt      DateTime       @default(now()) @map("created_at") @db.DateTime(3)
+  conversation   AIConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@index([createdAt])
+  @@map("ai_messages")
+}
+
+model WhatsAppWebhookEvent {
+  id              Int                    @id @default(autoincrement())
+  externalEventId String                 @unique @map("external_event_id") @db.VarChar(191)
+  eventType       String                 @map("event_type") @db.VarChar(64)
+  payloadHash     String                 @map("payload_hash") @db.Char(64)
+  receivedAt      DateTime               @default(now()) @map("received_at") @db.DateTime(3)
+  inboundEvents   WhatsAppInboundEvent[]
+  statusEvents    WhatsAppStatusEvent[]
+
+  @@index([receivedAt])
+  @@map("whatsapp_webhook_events")
+}
+
+model WhatsAppInboundEvent {
+  id                Int                   @id @default(autoincrement())
+  externalMessageId String                @unique @map("external_message_id") @db.VarChar(191)
+  webhookEventId    Int?                  @map("webhook_event_id")
+  phone             String                @db.VarChar(32)
+  body              String                @db.LongText
+  mediaType         String                @default("none") @map("media_type") @db.VarChar(24)
+  externalMediaId   String?               @map("external_media_id") @db.VarChar(191)
+  mediaMimeType     String                @default("") @map("media_mime_type") @db.VarChar(127)
+  mediaAssetId      Int?                  @map("media_asset_id")
+  mediaFilename     String                @default("") @map("media_filename") @db.VarChar(255)
+  profileName       String                @default("") @map("profile_name") @db.VarChar(191)
+  messageHistoryId  Int?                  @unique @map("message_history_id")
+  status            String                @default("pending") @db.VarChar(24)
+  attempts          Int                   @default(0)
+  errorMessage      String                @default("") @map("error_message") @db.VarChar(2048)
+  createdAt         DateTime              @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt         DateTime              @updatedAt @map("updated_at") @db.DateTime(3)
+  webhookEvent      WhatsAppWebhookEvent? @relation(fields: [webhookEventId], references: [id], onDelete: SetNull)
+  messageHistory    MessageHistory?       @relation(fields: [messageHistoryId], references: [id], onDelete: SetNull)
+  mediaAsset        MediaAsset?           @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@map("whatsapp_inbound_events")
+}
+
+model AutomationRule {
+  id               Int                  @id @default(autoincrement())
+  name             String               @db.VarChar(191)
+  triggerType      String               @default("keyword") @map("trigger_type") @db.VarChar(32)
+  keywords         Json
+  matchMode        String               @default("contains") @map("match_mode") @db.VarChar(24)
+  responseTemplate String               @map("response_template") @db.LongText
+  templateId       Int?                 @map("template_id")
+  cooldownMinutes  Int                  @default(30) @map("cooldown_minutes")
+  isActive         Boolean              @default(true) @map("is_active")
+  hitCount         Int                  @default(0) @map("hit_count")
+  createdAt        DateTime             @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt        DateTime             @updatedAt @map("updated_at") @db.DateTime(3)
+  template         Template?            @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  cooldowns        AutomationCooldown[]
+
+  @@index([isActive, triggerType])
+  @@map("automation_rules")
+}
+
+model AutomationCooldown {
+  ruleId          Int            @map("rule_id")
+  contactId       Int?           @map("contact_id")
+  contactPhone    String         @map("contact_phone") @db.VarChar(32)
+  lastTriggeredAt DateTime       @default(now()) @map("last_triggered_at") @db.DateTime(3)
+  rule            AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  contact         Contact?       @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  @@id([ruleId, contactPhone])
+  @@index([contactId])
+  @@map("automation_cooldowns")
+}
+
+model SafetyState {
+  id                  Int       @id @default(1)
+  isHalted            Boolean   @default(false) @map("is_halted")
+  haltReason          String    @default("") @map("halt_reason") @db.VarChar(500)
+  haltedAt            DateTime? @map("halted_at") @db.DateTime(3)
+  consecutiveFailures Int       @default(0) @map("consecutive_failures")
+  queuePaused         Boolean   @default(false) @map("queue_paused")
+  lastSentAt          DateTime? @map("last_sent_at") @db.DateTime(3)
+  deliveryLockToken   String    @default("") @map("delivery_lock_token") @db.VarChar(64)
+  deliveryLockUntil   DateTime? @map("delivery_lock_until") @db.DateTime(3)
+  lastIncidentId      Int?      @map("last_incident_id")
+  reviewedById        Int?      @map("reviewed_by")
+  reviewedAt          DateTime? @map("reviewed_at") @db.DateTime(3)
+  reviewedBy          User?     @relation("SafetyReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@map("safety_state")
+}
+
+model SafetyIncident {
+  id              Int       @id @default(autoincrement())
+  severity        String    @db.VarChar(24)
+  code            String    @db.VarChar(64)
+  message         String    @db.VarChar(1000)
+  details         Json?
+  resolved        Boolean   @default(false)
+  resolvedById    Int?      @map("resolved_by")
+  resolutionNotes String    @default("") @map("resolution_notes") @db.VarChar(2048)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  resolvedAt      DateTime? @map("resolved_at") @db.DateTime(3)
+  resolvedBy      User?     @relation("IncidentResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@index([resolved, severity, createdAt])
+  @@map("safety_incidents")
+}
+
+model WhatsAppStatusEvent {
+  id                Int                   @id @default(autoincrement())
+  externalStatusId  String                @unique @map("external_status_id") @db.VarChar(191)
+  webhookEventId    Int?                  @map("webhook_event_id")
+  whatsappMessageId String                @map("whatsapp_message_id") @db.VarChar(191)
+  status            String                @db.VarChar(32)
+  errorMessage      String                @default("") @map("error_message") @db.VarChar(2048)
+  processedAt       DateTime?             @map("processed_at") @db.DateTime(3)
+  createdAt         DateTime              @default(now()) @map("created_at") @db.DateTime(3)
+  webhookEvent      WhatsAppWebhookEvent? @relation(fields: [webhookEventId], references: [id], onDelete: SetNull)
+
+  @@index([processedAt, createdAt])
+  @@index([whatsappMessageId, status])
+  @@map("whatsapp_status_events")
+}
+
+model ActivityLog {
+  id        Int      @id @default(autoincrement())
+  level     String   @default("info") @db.VarChar(16)
+  category  String   @db.VarChar(64)
+  message   String   @db.VarChar(1000)
+  meta      Json
+  userId    Int?     @map("user_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([category, createdAt])
+  @@map("activity_logs")
+}
+
+model SessionMetadata {
+  provider         String   @id @db.VarChar(64)
+  encryptedPayload String   @map("encrypted_payload") @db.LongText
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@map("session_metadata")
+}
+
+model MediaAsset {
+  id             Int                    @id @default(autoincrement())
+  storageKey     String                 @unique @map("storage_key") @db.VarChar(512)
+  uploadKey      String?                @unique @map("upload_key") @db.VarChar(512)
+  originalName   String                 @map("original_name") @db.VarChar(255)
+  mimeType       String                 @map("mime_type") @db.VarChar(127)
+  sizeBytes      Int                    @map("size_bytes")
+  sha256         String?                @db.Char(64)
+  status         String                 @default("pending") @db.VarChar(24)
+  expiresAt      DateTime?              @map("expires_at") @db.DateTime(3)
+  createdById    Int?                   @map("created_by")
+  createdAt      DateTime               @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt      DateTime               @updatedAt @map("updated_at") @db.DateTime(3)
+  createdBy      User?                  @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  templates      Template[]
+  campaigns      Campaign[]
+  queueItems     MessageQueue[]
+  messageHistory MessageHistory[]
+  inboundEvents  WhatsAppInboundEvent[]
+
+  @@index([createdById, createdAt])
+  @@index([status, expiresAt])
+  @@map("media_assets")
+}
+
+model BackupArtifact {
+  id          Int       @id @default(autoincrement())
+  storageKey  String    @unique @map("storage_key") @db.VarChar(512)
+  format      String    @db.VarChar(32)
+  encryption  String    @default("none") @db.VarChar(64)
+  sizeBytes   Int       @map("size_bytes")
+  sha256      String    @db.Char(64)
+  createdById Int?      @map("created_by")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  expiresAt   DateTime? @map("expires_at") @db.DateTime(3)
+  createdBy   User?     @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@map("backup_artifacts")
+}
+
+model BackgroundJob {
+  id          Int            @id @default(autoincrement())
+  type        String         @db.VarChar(64)
+  status      String         @default("pending") @db.VarChar(24)
+  payload     Json
+  dedupeKey   String?        @unique @map("dedupe_key") @db.VarChar(191)
+  runAt       DateTime       @default(now()) @map("run_at") @db.DateTime(3)
+  lockedUntil DateTime?      @map("locked_until") @db.DateTime(3)
+  attempts    Int            @default(0)
+  maxAttempts Int            @default(5) @map("max_attempts")
+  lastError   String         @default("") @map("last_error") @db.VarChar(2048)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt   DateTime       @updatedAt @map("updated_at") @db.DateTime(3)
+  executions  JobExecution[]
+
+  @@index([status, runAt])
+  @@map("background_jobs")
+}
+
+model JobExecution {
+  id         Int           @id @default(autoincrement())
+  jobId      Int           @map("job_id")
+  status     String        @db.VarChar(24)
+  startedAt  DateTime      @default(now()) @map("started_at") @db.DateTime(3)
+  finishedAt DateTime?     @map("finished_at") @db.DateTime(3)
+  error      String        @default("") @db.VarChar(2048)
+  result     Json?
+  job        BackgroundJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, startedAt])
+  @@index([status, startedAt])
+  @@map("job_executions")
+}
+
+model AuthRateLimit {
+  bucketKey       String   @id @map("bucket_key") @db.Char(64)
+  hitCount        Int      @default(0) @map("hit_count")
+  windowStartedAt DateTime @map("window_started_at") @db.DateTime(3)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@index([updatedAt])
+  @@map("auth_rate_limits")
+}
+
+model SystemState {
+  id                 Int     @id @default(1)
+  adminSetupComplete Boolean @default(false) @map("admin_setup_complete")
+
+  @@map("system_state")
+}
+
+model MigrationTracking {
+  version   String   @id @db.VarChar(191)
+  appliedAt DateTime @default(now()) @map("applied_at") @db.DateTime(3)
+
+  @@map("migration_tracking")
+}

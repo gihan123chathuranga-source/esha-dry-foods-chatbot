@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { API_BASE, apiFetch, getStoredToken, setStoredToken } from '@/lib/api';
+import { REALTIME_BASE, apiFetch, getStoredToken, setStoredToken } from '@/lib/api';
 import { ShieldAlert, Lock, UserPlus, LogIn, Sun, Moon } from 'lucide-react';
 
 export interface UserInfo {
@@ -146,7 +146,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .then((res) => setSafetyState(res.state))
       .catch(() => {});
 
-    const socket: Socket = io(API_BASE, {
+    const socket: Socket = io(REALTIME_BASE, {
       auth: { token },
       transports: ['websocket', 'polling']
     });

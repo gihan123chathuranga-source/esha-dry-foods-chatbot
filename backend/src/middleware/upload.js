@@ -1,7 +1,5 @@
 const path = require('node:path');
-const crypto = require('node:crypto');
 const multer = require('multer');
-const config = require('../config/env');
 
 const ALLOWED_MEDIA_MIMES = new Map([
   ['image/jpeg', 'image'],
@@ -14,19 +12,8 @@ const ALLOWED_MEDIA_MIMES = new Map([
   ['text/plain', 'document']
 ]);
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, config.uploadDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
-    const id = crypto.randomBytes(12).toString('hex');
-    cb(null, `${Date.now()}_${id}${ext}`);
-  }
-});
-
 const mediaUpload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 16 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (!ALLOWED_MEDIA_MIMES.has(file.mimetype)) {

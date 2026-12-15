@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import { DashboardShell } from '@/components/DashboardShell';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, uploadMediaAsset } from '@/lib/api';
 import { FileText, Plus, Trash2, Paperclip, Image as ImageIcon } from 'lucide-react';
 
 interface Template {
@@ -42,14 +42,17 @@ export default function TemplatesPage() {
     e.preventDefault();
     setError('');
     setFeedback('');
-    const fd = new FormData();
-    fd.append('name', name);
-    fd.append('category', category);
-    fd.append('content', content);
-    if (mediaFile) fd.append('media', mediaFile);
-
     try {
-      await apiFetch('/api/templates', { method: 'POST', body: fd });
+      const mediaAsset = mediaFile ? await uploadMediaAsset(mediaFile) : null;
+      await apiFetch('/api/templates', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          category,
+          content,
+          mediaAssetId: mediaAsset?.id ?? null
+        })
+      });
       setName('');
       setContent('Hello {{name}}, ');
       setMediaFile(null);

@@ -3,8 +3,8 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { DashboardShell } from '@/components/DashboardShell';
 import { useApp } from '@/components/AppProvider';
-import { apiFetch } from '@/lib/api';
-import { Pause, Play, XCircle, RotateCcw, Search } from 'lucide-react';
+import { apiFetch, downloadProtectedFile } from '@/lib/api';
+import { Pause, Play, XCircle, RotateCcw, Search, Download } from 'lucide-react';
 
 interface QueueItem {
   id: number;
@@ -13,6 +13,8 @@ interface QueueItem {
   message_type: string;
   body: string;
   media_type: string;
+  media_asset_id: number | null;
+  media_filename: string;
   status: string;
   attempts: number;
   scheduled_at: string;
@@ -27,6 +29,8 @@ interface HistoryItem {
   message_type: string;
   body: string;
   media_type: string;
+  media_asset_id: number | null;
+  media_filename: string;
   status: string;
   error_message: string;
   created_at: string;
@@ -286,6 +290,19 @@ export default function QueuePage() {
                       <td className="px-4 py-3 capitalize">{h.message_type.replace('_', ' ')}</td>
                       <td className="px-4 py-3 max-w-sm">
                         <div className="line-clamp-2">{h.body}</div>
+                        {h.media_asset_id && (
+                          <button
+                            type="button"
+                            onClick={() => downloadProtectedFile(
+                              `/api/media/${h.media_asset_id}/download`,
+                              h.media_filename || 'whatsapp-attachment'
+                            ).catch((err) => setError(err.message))}
+                            className="mt-1 inline-flex items-center gap-1 text-sky-600 hover:underline dark:text-sky-400"
+                          >
+                            <Download className="h-3 w-3" />
+                            {h.media_filename || 'Download attachment'}
+                          </button>
+                        )}
                         {h.error_message && (
                           <div className="text-[11px] text-rose-500">{h.error_message}</div>
                         )}

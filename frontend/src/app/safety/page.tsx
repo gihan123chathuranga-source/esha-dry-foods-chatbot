@@ -4,7 +4,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { DashboardShell } from '@/components/DashboardShell';
 import { useApp } from '@/components/AppProvider';
 import { apiFetch, downloadProtectedFile } from '@/lib/api';
-import { ShieldAlert, ShieldCheck, Database, Download, KeyRound, Save } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, Database, Download, KeyRound, Save, RotateCcw } from 'lucide-react';
 
 interface SafetyOverview {
   state: {
@@ -42,6 +42,12 @@ interface BackupEntry {
   createdAt: string;
 }
 
+interface BackupSchedule {
+  enabled: boolean;
+  hour_utc: number;
+  retention_count: number;
+}
+
 export default function SafetyPage() {
   const { refreshTick } = useApp();
   const [overview, setOverview] = useState<SafetyOverview | null>(null);
@@ -57,6 +63,11 @@ export default function SafetyPage() {
   const [resumeQueue, setResumeQueue] = useState(false);
 
   const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [backupSchedule, setBackupSchedule] = useState<BackupSchedule>({
+    enabled: false,
+    hour_utc: 2,
+    retention_count: 10
+  });
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
@@ -65,13 +76,15 @@ export default function SafetyPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [ov, bk] = await Promise.all([
+      const [ov, bk, schedule] = await Promise.all([
         apiFetch<SafetyOverview>('/api/safety/overview'),
-        apiFetch<{ backups: BackupEntry[] }>('/api/safety/backups')
+        apiFetch<{ backups: BackupEntry[] }>('/api/safety/backups'),
+        apiFetch<{ schedule: BackupSchedule }>('/api/safety/backups/config')
       ]);
       setOverview(ov);
       setLimitsForm(ov.limits);
       setBackups(bk.backups);
+      setBackupSchedule(schedule.schedule);
     } catch (err: any) {
       setError(err.message);
     }
@@ -124,7 +137,61 @@ export default function SafetyPage() {
         { method: 'POST' }
       );
       setBackups(res.backups);
-      setFeedback(`SQLite backup created: ${res.backup.filename}`);
+      setFeedback(`Encrypted MySQL backup created: ${res.backup.filename}`);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleSaveBackupSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setFeedback('');
+    try {
+      const result = await apiFetch<{ schedule: BackupSchedule }>('/api/safety/backups/config', {
+        method: 'PUT',
+        body: JSON.stringify(backupSchedule)
+      });
+      setBackupSchedule(result.schedule);
+      setFeedback(result.schedule.enabled
+        ? `Daily backup scheduled for ${String(result.schedule.hour_utc).padStart(2, '0')}:00 UTC.`
+        : 'Scheduled backups are disabled.');
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleVerifyBackup = async (filename: string) => {
+    setError('');
+    setFeedback('');
+    try {
+      const result = await apiFetch<{
+        valid: boolean;
+        verification: { rowCount: number; tableCounts: Record<string, number> };
+      }>(`/api/safety/backups/${encodeURIComponent(filename)}/verify`, { method: 'POST' });
+      setFeedback(`Backup verified: ${result.verification.rowCount} rows across ${Object.keys(result.verification.tableCounts).length} tables.`);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleRestoreBackup = async (filename: string) => {
+    if (!window.confirm(
+      'Restore is restricted to an explicitly enabled loopback MySQL test database. It replaces that test database and creates a pre-restore backup first. Continue?'
+    )) return;
+    setError('');
+    setFeedback('');
+    try {
+      const result = await apiFetch<{
+        restored: boolean;
+        preRestoreBackup: string;
+        restoredRowCount: number;
+      }>(`/api/safety/backups/${encodeURIComponent(filename)}/restore`, {
+        method: 'POST',
+        body: JSON.stringify({ confirmation: 'REPLACE_DISPOSABLE_TEST_DATABASE' })
+      });
+      setFeedback(`Test database restored (${result.restoredRowCount} rows). Pre-restore backup: ${result.preRestoreBackup}`);
+      await loadAll();
     } catch (err: any) {
       setError(err.message);
     }
@@ -330,7 +397,7 @@ export default function SafetyPage() {
             <div className="flex items-center justify-between">
               <h2 className="font-bold text-sm flex items-center gap-2">
                 <Database className="w-4 h-4 text-sky-500" />
-                SQLite Database Backups
+                Encrypted MySQL Backups
               </h2>
               <button
                 onClick={handleCreateBackup}
@@ -351,18 +418,77 @@ export default function SafetyPage() {
                         {(b.sizeBytes / 1024).toFixed(1)} KB · {new Date(b.createdAt).toLocaleString()}
                       </div>
                     </div>
-                    <button
-                      onClick={() =>
-                        downloadProtectedFile(`/api/safety/backups/${encodeURIComponent(b.filename)}`, b.filename)
-                      }
-                      className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" /> Download
-                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => handleVerifyBackup(b.filename)}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs cursor-pointer"
+                      >
+                        Verify
+                      </button>
+                      <button
+                        onClick={() => handleRestoreBackup(b.filename)}
+                        className="px-2.5 py-1 rounded-lg border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 flex items-center gap-1 text-xs cursor-pointer"
+                        title="Only works on an explicitly enabled loopback MySQL test database"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Restore (test)
+                      </button>
+                      <button
+                        onClick={() =>
+                          downloadProtectedFile(`/api/safety/backups/${encodeURIComponent(b.filename)}`, b.filename)
+                            .catch((err) => setError(err.message))
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download
+                      </button>
+                    </div>
                   </div>
                 ))
               )}
             </div>
+            <form onSubmit={handleSaveBackupSchedule} className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-3">
+              <label className="flex items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={backupSchedule.enabled}
+                  onChange={(e) => setBackupSchedule({ ...backupSchedule, enabled: e.target.checked })}
+                />
+                Enable daily encrypted backup
+              </label>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <label>
+                  UTC hour
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={backupSchedule.hour_utc}
+                    onChange={(e) => setBackupSchedule({ ...backupSchedule, hour_utc: Number(e.target.value) })}
+                    className="mt-1 w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </label>
+                <label>
+                  Retain newest backups
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={backupSchedule.retention_count}
+                    onChange={(e) => setBackupSchedule({ ...backupSchedule, retention_count: Number(e.target.value) })}
+                    className="mt-1 w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  />
+                </label>
+              </div>
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Save Backup Schedule
+              </button>
+              <p className="text-[11px] text-slate-500">
+                The hourly Vercel cron invokes the protected route; scheduled backups remain disabled until enabled here.
+              </p>
+            </form>
           </div>
 
           <form

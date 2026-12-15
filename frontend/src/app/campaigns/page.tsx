@@ -3,7 +3,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { DashboardShell } from '@/components/DashboardShell';
 import { useApp } from '@/components/AppProvider';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, uploadMediaAsset } from '@/lib/api';
 import { Send, Pause, Play, XCircle, ShieldAlert, CalendarClock } from 'lucide-react';
 
 interface Contact {
@@ -107,20 +107,23 @@ export default function CampaignsPage() {
       return;
     }
 
-    const fd = new FormData();
-    fd.append('name', name);
-    if (templateId) fd.append('templateId', templateId);
-    fd.append('messageBody', messageBody);
-    fd.append('targetType', targetType);
-    fd.append('targetIds', JSON.stringify(selectedIds));
-    fd.append('startImmediately', 'true');
-    if (scheduledAt) fd.append('scheduledAt', scheduledAt);
-    if (mediaFile) fd.append('media', mediaFile);
-
     try {
+      const mediaAsset = mediaFile ? await uploadMediaAsset(mediaFile) : null;
       const res = await apiFetch<{ enqueueResult?: { queuedCount: number; skippedCount: number } }>(
         '/api/campaigns',
-        { method: 'POST', body: fd }
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            templateId: templateId ? Number(templateId) : null,
+            mediaAssetId: mediaAsset?.id ?? null,
+            messageBody,
+            targetType,
+            targetIds: selectedIds,
+            startImmediately: true,
+            scheduledAt: scheduledAt || null
+          })
+        }
       );
       setName('');
       setSelectedIds([]);
@@ -141,13 +144,16 @@ export default function CampaignsPage() {
     e.preventDefault();
     setError('');
     setFeedback('');
-    const fd = new FormData();
-    fd.append('contactId', singleContactId);
-    fd.append('body', singleBody);
-    if (singleMedia) fd.append('media', singleMedia);
-
     try {
-      await apiFetch('/api/queue/send-single', { method: 'POST', body: fd });
+      const mediaAsset = singleMedia ? await uploadMediaAsset(singleMedia) : null;
+      await apiFetch('/api/queue/send-single', {
+        method: 'POST',
+        body: JSON.stringify({
+          contactId: Number(singleContactId),
+          body: singleBody,
+          mediaAssetId: mediaAsset?.id ?? null
+        })
+      });
       setSingleBody('Hi {{name}}, ');
       setSingleMedia(null);
       setFeedback('Single message added to persistent safety queue.');

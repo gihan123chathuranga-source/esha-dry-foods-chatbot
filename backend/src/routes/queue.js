@@ -1,27 +1,28 @@
 const express = require('express');
 const { z } = require('zod');
-const { getDb } = require('../db/database');
+const { getDb } = require('../db/postgres');
 const { requireAuth } = require('../middleware/auth');
 const { mediaUpload, inferMediaType } = require('../middleware/upload');
 const queueService = require('../services/queueService');
 const safetyService = require('../services/safetyService');
+const { storeUploadedFile } = require('../services/objectStorageService');
 
 const router = express.Router();
 router.use(requireAuth);
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   const db = getDb();
   const { status = 'all', limit = '100' } = req.query;
   const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 300);
 
   const items =
     status !== 'all'
-      ? db
+      ? await db
           .prepare('SELECT * FROM message_queue WHERE status = ? ORDER BY id DESC LIMIT ?')
           .all(status, safeLimit)
-      : db.prepare('SELECT * FROM message_queue ORDER BY id DESC LIMIT ?').all(safeLimit);
+      : await db.prepare('SELECT * FROM message_queue ORDER BY id DESC LIMIT ?').all(safeLimit);
 
-  const counts = db
+  const counts = await db
     .prepare(
       `SELECT
         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
@@ -38,18 +39,18 @@ router.get('/', (req, res) => {
   res.json({
     items,
     counts,
-    safetyState: safetyService.getSafetyState()
+    safetyState: await safetyService.getSafetyState()
   });
 });
 
-router.get('/history', (req, res) => {
+router.get('/history', async (req, res) => {
   const db = getDb();
   const { search = '', direction = 'all', status = 'all', limit = '150' } = req.query;
   const conditions = [];
   const params = [];
 
   if (search) {
-    conditions.push('(phone LIKE ? OR contact_name LIKE ? OR body LIKE ?)');
+    conditions.push('(phone ILIKE ? OR contact_name ILIKE ? OR body ILIKE ?)');
     const q = `%${search}%`;
     params.push(q, q, q);
   }
@@ -65,14 +66,14 @@ router.get('/history', (req, res) => {
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const safeLimit = Math.min(Math.max(Number(limit) || 150, 1), 500);
 
-  const history = db
+  const history = await db
     .prepare(`SELECT * FROM message_history ${where} ORDER BY id DESC LIMIT ?`)
     .all(...params, safeLimit);
 
   res.json({ history });
 });
 
-router.post('/send-single', mediaUpload.single('media'), (req, res) => {
+router.post('/send-single', mediaUpload.single('media'), async (req, res) => {
   const schema = z.object({
     contactId: z.coerce.number().int().positive(),
     body: z.string().trim().min(1).max(4000),
@@ -85,7 +86,7 @@ router.post('/send-single', mediaUpload.single('media'), (req, res) => {
     return res.status(400).json({ error: 'Contact and message body are required' });
   }
 
-  const state = safetyService.getSafetyState();
+  const state = await safetyService.getSafetyState();
   if (state.is_halted) {
     return res.status(409).json({ error: 'Sending is halted pending administrator safety review.' });
   }
@@ -97,10 +98,10 @@ router.post('/send-single', mediaUpload.single('media'), (req, res) => {
 
   if (req.file) {
     mediaType = inferMediaType(req.file.mimetype);
-    mediaPath = req.file.path;
+    mediaPath = await storeUploadedFile(req.file);
     mediaFilename = req.file.originalname;
   } else if (parsed.data.templateId) {
-    const tpl = db.prepare('SELECT * FROM templates WHERE id = ?').get(parsed.data.templateId);
+    const tpl = await db.prepare('SELECT * FROM templates WHERE id = ?').get(parsed.data.templateId);
     if (tpl && tpl.media_type !== 'none') {
       mediaType = tpl.media_type;
       mediaPath = tpl.media_path;
@@ -112,7 +113,7 @@ router.post('/send-single', mediaUpload.single('media'), (req, res) => {
     ? new Date(parsed.data.scheduledAt).toISOString().replace('T', ' ').slice(0, 19)
     : null;
 
-  const result = queueService.enqueueMessage({
+  const result = await queueService.enqueueMessage({
     contactId: parsed.data.contactId,
     messageType: 'manual',
     body: parsed.data.body,
@@ -129,42 +130,42 @@ router.post('/send-single', mediaUpload.single('media'), (req, res) => {
   res.status(201).json({ item: result.item });
 });
 
-router.post('/pause-all', (_req, res) => {
-  queueService.pauseAllQueue();
+router.post('/pause-all', async (_req, res) => {
+  await queueService.pauseAllQueue();
   res.json({ ok: true });
 });
 
-router.post('/resume-all', (_req, res) => {
+router.post('/resume-all', async (_req, res) => {
   try {
-    queueService.resumeAllQueue();
+    await queueService.resumeAllQueue();
     res.json({ ok: true });
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
 });
 
-router.post('/:id/pause', (req, res) => {
-  queueService.pauseQueueItem(Number(req.params.id));
+router.post('/:id/pause', async (req, res) => {
+  await queueService.pauseQueueItem(Number(req.params.id));
   res.json({ ok: true });
 });
 
-router.post('/:id/resume', (req, res) => {
+router.post('/:id/resume', async (req, res) => {
   try {
-    queueService.resumeQueueItem(Number(req.params.id));
+    await queueService.resumeQueueItem(Number(req.params.id));
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-router.post('/:id/cancel', (req, res) => {
-  queueService.cancelQueueItem(Number(req.params.id));
+router.post('/:id/cancel', async (req, res) => {
+  await queueService.cancelQueueItem(Number(req.params.id));
   res.json({ ok: true });
 });
 
-router.post('/:id/retry', (req, res) => {
+router.post('/:id/retry', async (req, res) => {
   try {
-    queueService.retryQueueItem(Number(req.params.id));
+    await queueService.retryQueueItem(Number(req.params.id));
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });

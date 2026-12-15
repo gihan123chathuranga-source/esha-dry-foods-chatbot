@@ -1,15 +1,18 @@
 const config = require('../config/env');
-const WhatsAppWebProvider = require('./WhatsAppWebProvider');
-const CloudApiProviderStub = require('./CloudApiProviderStub');
 
 let instance = null;
 
 function getWhatsAppProvider() {
   if (!instance) {
-    instance =
-      config.whatsappProvider === 'cloud_api'
-        ? new CloudApiProviderStub()
-        : new WhatsAppWebProvider();
+    if (config.whatsappProvider === 'cloud_api') {
+      const CloudApiProvider = require('./CloudApiProvider');
+      instance = new CloudApiProvider();
+    } else if (config.whatsappProvider === 'web_js') {
+      const WhatsAppWebProvider = require('./WhatsAppWebProvider');
+      instance = new WhatsAppWebProvider();
+    } else {
+      throw new Error(`Unsupported WhatsApp provider: ${config.whatsappProvider}`);
+    }
   }
   return instance;
 }

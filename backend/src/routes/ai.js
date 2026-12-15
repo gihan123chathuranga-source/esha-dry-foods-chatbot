@@ -26,13 +26,13 @@ router.get('/status', (_req, res) => {
   res.json({ configured: Boolean(config.geminiApiKey), model: config.geminiModel });
 });
 
-router.get('/conversations/:sessionId', (req, res) => {
+router.get('/conversations/:sessionId', async (req, res) => {
   const parsed = sessionIdSchema.safeParse(req.params.sessionId);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid conversation ID' });
   }
   const ownerKey = `dashboard:${req.user.id}:${parsed.data}`;
-  res.json({ messages: aiChatService.getConversationHistory(ownerKey) });
+  res.json({ messages: await aiChatService.getConversationHistory(ownerKey) });
 });
 
 router.post('/chat', chatLimiter, async (req, res) => {
@@ -50,7 +50,7 @@ router.post('/chat', chatLimiter, async (req, res) => {
     res.json(result);
   } catch (error) {
     if (error.statusCode === 502) {
-      logActivity('error', 'ai', 'Gemini chat request failed');
+      await logActivity('error', 'ai', 'Gemini chat request failed');
     }
     const statusCode = error.statusCode || 500;
     const safeMessage = statusCode === 500

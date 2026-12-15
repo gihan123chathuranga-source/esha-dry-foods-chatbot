@@ -1,8 +1,9 @@
 const express = require('express');
 const { z } = require('zod');
-const { getDb } = require('../db/database');
+const { getDb } = require('../db/postgres');
 const { requireAuth } = require('../middleware/auth');
 const { mediaUpload, inferMediaType } = require('../middleware/upload');
+const { storeUploadedFile } = require('../services/objectStorageService');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -16,12 +17,12 @@ const templateSchema = z.object({
   content: z.string().trim().min(1).max(4000)
 });
 
-router.get('/', (_req, res) => {
-  const templates = getDb().prepare('SELECT * FROM templates ORDER BY id DESC').all();
+router.get('/', async (_req, res) => {
+  const templates = await getDb().prepare('SELECT * FROM templates ORDER BY id DESC').all();
   res.json({ templates });
 });
 
-router.post('/', mediaUpload.single('media'), (req, res) => {
+router.post('/', mediaUpload.single('media'), async (req, res) => {
   const parsed = templateSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid template data', details: parsed.error.flatten() });
@@ -29,11 +30,11 @@ router.post('/', mediaUpload.single('media'), (req, res) => {
 
   const db = getDb();
   const mediaType = req.file ? inferMediaType(req.file.mimetype) : 'none';
-  const mediaPath = req.file ? req.file.path : '';
+  const mediaPath = req.file ? await storeUploadedFile(req.file) : '';
   const mediaFilename = req.file ? req.file.originalname : '';
 
   try {
-    const info = db
+    const info = await db
       .prepare(
         `INSERT INTO templates (name, category, content, media_type, media_path, media_filename)
          VALUES (?, ?, ?, ?, ?, ?)`
@@ -46,19 +47,19 @@ router.post('/', mediaUpload.single('media'), (req, res) => {
         mediaPath,
         mediaFilename
       );
-    const template = db.prepare('SELECT * FROM templates WHERE id = ?').get(info.lastInsertRowid);
+    const template = await db.prepare('SELECT * FROM templates WHERE id = ?').get(info.lastInsertRowid);
     res.status(201).json({ template });
   } catch (err) {
-    if (String(err.message).includes('UNIQUE')) {
+    if (err.code === '23505') {
       return res.status(409).json({ error: 'Template name already exists' });
     }
     res.status(500).json({ error: err.message });
   }
 });
 
-router.put('/:id', mediaUpload.single('media'), (req, res) => {
+router.put('/:id', mediaUpload.single('media'), async (req, res) => {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM templates WHERE id = ?').get(req.params.id);
+  const existing = await db.prepare('SELECT * FROM templates WHERE id = ?').get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Template not found' });
 
   const parsed = templateSchema.partial().safeParse(req.body);
@@ -76,11 +77,11 @@ router.put('/:id', mediaUpload.single('media'), (req, res) => {
     mediaFilename = '';
   } else if (req.file) {
     mediaType = inferMediaType(req.file.mimetype);
-    mediaPath = req.file.path;
+    mediaPath = await storeUploadedFile(req.file);
     mediaFilename = req.file.originalname;
   }
 
-  db.prepare(
+  await db.prepare(
     `UPDATE templates
      SET name = ?, category = ?, content = ?, media_type = ?, media_path = ?, media_filename = ?, updated_at = datetime('now')
      WHERE id = ?`
@@ -94,12 +95,12 @@ router.put('/:id', mediaUpload.single('media'), (req, res) => {
     existing.id
   );
 
-  const template = db.prepare('SELECT * FROM templates WHERE id = ?').get(existing.id);
+  const template = await db.prepare('SELECT * FROM templates WHERE id = ?').get(existing.id);
   res.json({ template });
 });
 
-router.delete('/:id', (req, res) => {
-  const info = getDb().prepare('DELETE FROM templates WHERE id = ?').run(req.params.id);
+router.delete('/:id', async (req, res) => {
+  const info = await getDb().prepare('DELETE FROM templates WHERE id = ?').run(req.params.id);
   if (info.changes === 0) return res.status(404).json({ error: 'Template not found' });
   res.json({ ok: true });
 });

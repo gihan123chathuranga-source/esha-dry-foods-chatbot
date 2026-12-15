@@ -42,7 +42,7 @@ router.get('/', (req, res) => {
   return res.status(200).type('text/plain').send(challenge);
 });
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   if (!config.metaAppSecret) {
     return res.status(503).json({ error: 'Webhook signature verification is not configured' });
   }
@@ -69,10 +69,10 @@ router.post('/', (req, res) => {
   }
 
   try {
-    const result = provider.processWebhook(payload, req.body);
+    const result = await provider.processWebhook(payload, req.body);
     return res.status(200).json({ received: true, ...result });
   } catch {
-    logActivity('error', 'meta_webhook', 'Failed to process a verified WhatsApp webhook');
+    await logActivity('error', 'meta_webhook', 'Failed to process a verified WhatsApp webhook');
     return res.status(500).json({ error: 'Failed to process webhook event' });
   }
 });

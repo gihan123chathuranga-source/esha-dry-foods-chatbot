@@ -1,4 +1,13 @@
-const { getDb, getSetting, setSetting, SAFETY_BOUNDS } = require('../db/database');
+const { getDb, getSetting, setSetting } = require('../db/postgres');
+
+const SAFETY_BOUNDS = {
+  daily_limit: { min: 1, max: 250, default: 50 },
+  hourly_limit: { min: 1, max: 40, default: 15 },
+  min_interval_seconds: { min: 10, max: 300, default: 15 },
+  max_campaign_size: { min: 1, max: 200, default: 50 },
+  consecutive_failure_threshold: { min: 2, max: 10, default: 3 },
+  dedupe_window_minutes: { min: 5, max: 1440, default: 60 }
+};
 const { logActivity, getSocketIo } = require('./activityService');
 const { sha256, normalizePhone } = (() => ({
   sha256: require('../utils/crypto').sha256,
@@ -29,6 +38,9 @@ const RESTRICTION_PATTERNS = [
   /too many/i,
   /429/,
   /not-authorized/i,
+  /oauth/i,
+  /access token/i,
+  /permission/i,
   /logged.?out/i,
   /auth_failure/i
 ];
@@ -48,8 +60,8 @@ function clampLimit(key, value) {
   return Math.min(Math.max(Math.round(num), bound.min), bound.max);
 }
 
-function getSafetyLimits() {
-  const stored = getSetting('safety_limits') || {};
+async function getSafetyLimits() {
+  const stored = (await getSetting('safety_limits')) || {};
   return {
     daily_limit: clampLimit('daily_limit', stored.daily_limit ?? SAFETY_BOUNDS.daily_limit.default),
     hourly_limit: clampLimit('hourly_limit', stored.hourly_limit ?? SAFETY_BOUNDS.hourly_limit.default),
@@ -73,8 +85,8 @@ function getSafetyLimits() {
   };
 }
 
-function updateSafetyLimits(input) {
-  const current = getSafetyLimits();
+async function updateSafetyLimits(input) {
+  const current = await getSafetyLimits();
   const next = {
     daily_limit: input.daily_limit !== undefined ? clampLimit('daily_limit', input.daily_limit) : current.daily_limit,
     hourly_limit: input.hourly_limit !== undefined ? clampLimit('hourly_limit', input.hourly_limit) : current.hourly_limit,
@@ -102,35 +114,35 @@ function updateSafetyLimits(input) {
     next.hourly_limit = next.daily_limit;
   }
 
-  setSetting('safety_limits', next);
-  logActivity('safety', 'safety_limits', 'Administrator updated protective sending limits', next);
+  await setSetting('safety_limits', next);
+  await logActivity('safety', 'safety_limits', 'Administrator updated protective sending limits', next);
   return next;
 }
 
-function getSafetyState() {
+async function getSafetyState() {
   const db = getDb();
   return db.prepare('SELECT * FROM safety_state WHERE id = 1').get();
 }
 
-function getQuotaUsage() {
+async function getQuotaUsage() {
   const db = getDb();
-  const limits = getSafetyLimits();
+  const limits = await getSafetyLimits();
 
-  const sentToday = db
+  const sentToday = (await db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM message_history
        WHERE direction = 'outbound' AND status = 'sent'
          AND created_at >= datetime('now', 'start of day')`
     )
-    .get().cnt;
+    .get()).cnt;
 
-  const sentLastHour = db
+  const sentLastHour = (await db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM message_history
        WHERE direction = 'outbound' AND status = 'sent'
          AND created_at >= datetime('now', '-1 hour')`
     )
-    .get().cnt;
+    .get()).cnt;
 
   return {
     sent_today: sentToday,
@@ -151,19 +163,19 @@ function getQuotaUsage() {
  * 'pending' inbound contacts may receive a single auto-reply while still remaining
  * ineligible for outbound campaigns.
  */
-function checkContactConsent(contactOrPhone, { allowInboundInquiry = false } = {}) {
+async function checkContactConsent(contactOrPhone, { allowInboundInquiry = false } = {}) {
   const db = getDb();
   let contact = null;
   if (typeof contactOrPhone === 'number' && Number.isInteger(contactOrPhone) && contactOrPhone > 0) {
-    contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactOrPhone);
+    contact = await db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactOrPhone);
   } else if (typeof contactOrPhone === 'object' && contactOrPhone !== null && contactOrPhone.id) {
-    contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactOrPhone.id);
+    contact = await db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactOrPhone.id);
   } else {
     const phone = normalizePhone(
       typeof contactOrPhone === 'object' ? contactOrPhone?.phone : contactOrPhone
     );
     if (phone) {
-      contact = db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
+      contact = await db.prepare('SELECT * FROM contacts WHERE phone = ?').get(phone);
     }
   }
 
@@ -185,7 +197,7 @@ function checkContactConsent(contactOrPhone, { allowInboundInquiry = false } = {
     };
   }
   if (contact.opt_in_status !== 'opted_in') {
-    const inboundPolicy = getSetting('automation_inbound_policy');
+    const inboundPolicy = await getSetting('automation_inbound_policy');
     if (allowInboundInquiry && inboundPolicy?.reply_to_unregistered_inbound && contact.opt_in_status === 'pending') {
       return { allowed: true, reason: 'Inbound customer inquiry auto-reply permitted', contact };
     }
@@ -207,12 +219,12 @@ function buildDedupeKey({ campaignId, phone, body, messageType }) {
   return sha256(`msg:${messageType || 'manual'}:${normalized}:${String(body || '').trim()}`);
 }
 
-function isDuplicateRecentMessage(dedupeKey, campaignId = null) {
+async function isDuplicateRecentMessage(dedupeKey, campaignId = null) {
   const db = getDb();
-  const limits = getSafetyLimits();
+  const limits = await getSafetyLimits();
 
   if (campaignId) {
-    const existing = db
+    const existing = await db
       .prepare(
         `SELECT id FROM message_queue
          WHERE dedupe_key = ? AND status IN ('pending', 'processing', 'sent')
@@ -223,7 +235,7 @@ function isDuplicateRecentMessage(dedupeKey, campaignId = null) {
   }
 
   const windowExpr = `-${limits.dedupe_window_minutes} minutes`;
-  const existing = db
+  const existing = await db
     .prepare(
       `SELECT id FROM message_queue
        WHERE dedupe_key = ?
@@ -235,19 +247,19 @@ function isDuplicateRecentMessage(dedupeKey, campaignId = null) {
   return Boolean(existing);
 }
 
-function createSafetyIncident({ severity = 'warning', code, message, details = '', haltSystem = false }) {
+async function createSafetyIncident({ severity = 'warning', code, message, details = '', haltSystem = false }) {
   const db = getDb();
-  const res = db
+  const res = await db
     .prepare(
       `INSERT INTO safety_incidents (severity, code, message, details)
        VALUES (?, ?, ?, ?)`
     )
     .run(severity, code, message, details);
 
-  const incident = db.prepare('SELECT * FROM safety_incidents WHERE id = ?').get(res.lastInsertRowid);
+  const incident = await db.prepare('SELECT * FROM safety_incidents WHERE id = ?').get(res.lastInsertRowid);
 
   if (haltSystem) {
-    db.prepare(
+    await db.prepare(
       `UPDATE safety_state
        SET is_halted = 1,
            halt_reason = ?,
@@ -258,17 +270,17 @@ function createSafetyIncident({ severity = 'warning', code, message, details = '
     ).run(message, incident.id);
 
     // Pause any running campaigns for administrator review
-    db.prepare(
+    await db.prepare(
       `UPDATE campaigns SET status = 'halted_safety' WHERE status = 'running'`
     ).run();
 
     // Pause pending queue items
-    db.prepare(
+    await db.prepare(
       `UPDATE message_queue SET status = 'paused', updated_at = datetime('now') WHERE status = 'pending'`
     ).run();
   }
 
-  logActivity('safety', 'safety_incident', `[${code}] ${message}`, {
+  await logActivity('safety', 'safety_incident', `[${code}] ${message}`, {
     incidentId: incident.id,
     severity,
     haltSystem
@@ -277,14 +289,14 @@ function createSafetyIncident({ severity = 'warning', code, message, details = '
   const io = getSocketIo();
   if (io) {
     io.emit('safety:incident', { incident, halted: haltSystem });
-    io.emit('safety:state', getSafetyState());
+    io.emit('safety:state', await getSafetyState());
     io.emit('queue:refresh');
   }
 
   return incident;
 }
 
-function triggerSafetyHalt(code, message, details = '') {
+async function triggerSafetyHalt(code, message, details = '') {
   return createSafetyIncident({
     severity: 'critical',
     code,
@@ -294,13 +306,13 @@ function triggerSafetyHalt(code, message, details = '') {
   });
 }
 
-function resolveSafetyHalt(adminUserId, resolutionNotes, resumeQueue = false) {
+async function resolveSafetyHalt(adminUserId, resolutionNotes, resumeQueue = false) {
   const db = getDb();
   if (!resolutionNotes || String(resolutionNotes).trim().length < 5) {
     throw new Error('Administrator review notes (minimum 5 characters) are required before resuming.');
   }
 
-  db.prepare(
+  await db.prepare(
     `UPDATE safety_incidents
      SET resolved = 1,
          resolved_by = ?,
@@ -309,7 +321,7 @@ function resolveSafetyHalt(adminUserId, resolutionNotes, resumeQueue = false) {
      WHERE resolved = 0`
   ).run(adminUserId, String(resolutionNotes).trim());
 
-  db.prepare(
+  await db.prepare(
     `UPDATE safety_state
      SET is_halted = 0,
          halt_reason = '',
@@ -321,33 +333,33 @@ function resolveSafetyHalt(adminUserId, resolutionNotes, resumeQueue = false) {
   ).run(resumeQueue ? 0 : 1, adminUserId);
 
   if (resumeQueue) {
-    db.prepare(
+    await db.prepare(
       `UPDATE message_queue
        SET status = 'pending', updated_at = datetime('now')
        WHERE status = 'paused'`
     ).run();
-    db.prepare(
+    await db.prepare(
       `UPDATE campaigns SET status = 'running' WHERE status = 'halted_safety'`
     ).run();
   }
 
-  logActivity('safety', 'safety_resolved', 'Administrator reviewed and cleared safety halt', {
+  await logActivity('safety', 'safety_resolved', 'Administrator reviewed and cleared safety halt', {
     adminUserId,
     resumeQueue
   });
 
   const io = getSocketIo();
   if (io) {
-    io.emit('safety:state', getSafetyState());
+    io.emit('safety:state', await getSafetyState());
     io.emit('queue:refresh');
   }
 
   return getSafetyState();
 }
 
-function recordSendSuccess() {
+async function recordSendSuccess() {
   const db = getDb();
-  db.prepare(
+  await db.prepare(
     `UPDATE safety_state
      SET consecutive_failures = 0,
          last_sent_at = datetime('now')
@@ -362,13 +374,13 @@ function classifyError(errorMessage) {
   return { isRestriction, isInvalidRecipient };
 }
 
-function recordSendFailure(errorMessage) {
+async function recordSendFailure(errorMessage) {
   const db = getDb();
-  const limits = getSafetyLimits();
+  const limits = await getSafetyLimits();
   const { isRestriction, isInvalidRecipient } = classifyError(errorMessage);
 
   if (isRestriction) {
-    triggerSafetyHalt(
+    await triggerSafetyHalt(
       'ACCOUNT_RESTRICTION_DETECTED',
       'Potential WhatsApp restriction or authorization error detected. All outgoing queues have been halted.',
       String(errorMessage)
@@ -376,13 +388,13 @@ function recordSendFailure(errorMessage) {
     return { halted: true, isRestriction, isInvalidRecipient };
   }
 
-  db.prepare(
+  await db.prepare(
     `UPDATE safety_state SET consecutive_failures = consecutive_failures + 1 WHERE id = 1`
   ).run();
-  const state = getSafetyState();
+  const state = await getSafetyState();
 
   if (state.consecutive_failures >= limits.consecutive_failure_threshold) {
-    triggerSafetyHalt(
+    await triggerSafetyHalt(
       'CONSECUTIVE_FAILURES',
       `Stopped sending automatically after ${state.consecutive_failures} consecutive delivery failures. Administrator review required.`,
       `Last error: ${errorMessage}`
@@ -396,8 +408,8 @@ function recordSendFailure(errorMessage) {
 /**
  * Evaluates whether the worker may send a single message right now.
  */
-function canSendNow(queueItem, whatsappStatus) {
-  const state = getSafetyState();
+async function canSendNow(queueItem, whatsappStatus) {
+  const state = await getSafetyState();
   if (state.is_halted) {
     return { allowed: false, reason: 'System is halted pending administrator safety review', code: 'SAFETY_HALTED' };
   }
@@ -408,7 +420,7 @@ function canSendNow(queueItem, whatsappStatus) {
     return { allowed: false, reason: 'WhatsApp session is not connected/ready', code: 'SESSION_DISCONNECTED' };
   }
 
-  const quota = getQuotaUsage();
+  const quota = await getQuotaUsage();
   if (quota.daily_remaining <= 0) {
     return { allowed: false, reason: 'Daily protective sending quota reached', code: 'DAILY_LIMIT_REACHED' };
   }
@@ -433,7 +445,7 @@ function canSendNow(queueItem, whatsappStatus) {
 
   // Always verify consent right before sending (inbound auto-replies respect inbound policy toggle)
   const isInboundReply = ['welcome', 'after_hours', 'auto_reply'].includes(queueItem.message_type);
-  const consent = checkContactConsent(queueItem.contact_id || queueItem.recipient_phone, {
+  const consent = await checkContactConsent(queueItem.contact_id || queueItem.recipient_phone, {
     allowInboundInquiry: isInboundReply
   });
   if (!consent.allowed) {
@@ -443,7 +455,7 @@ function canSendNow(queueItem, whatsappStatus) {
   return { allowed: true, contact: consent.contact };
 }
 
-function handleInboundOptKeywords(phone, body) {
+async function handleInboundOptKeywords(phone, body) {
   const normalizedBody = String(body || '').trim().toLowerCase();
   const normalizedPhone = normalizePhone(phone);
   if (!normalizedPhone || !normalizedBody) return { action: null };
@@ -451,9 +463,9 @@ function handleInboundOptKeywords(phone, body) {
   const db = getDb();
 
   if (OPT_OUT_KEYWORDS.has(normalizedBody)) {
-    const contact = db.prepare('SELECT * FROM contacts WHERE phone = ?').get(normalizedPhone);
+    const contact = await db.prepare('SELECT * FROM contacts WHERE phone = ?').get(normalizedPhone);
     if (contact) {
-      db.prepare(
+      await db.prepare(
         `UPDATE contacts
          SET opt_in_status = 'opted_out',
              blacklisted = 1,
@@ -464,7 +476,7 @@ function handleInboundOptKeywords(phone, body) {
       ).run(contact.id);
 
       // Cancel any pending/paused queue items for this contact immediately
-      db.prepare(
+      await db.prepare(
         `UPDATE message_queue
          SET status = 'cancelled',
              error_message = 'Cancelled: recipient opted out',
@@ -473,22 +485,22 @@ function handleInboundOptKeywords(phone, body) {
            AND status IN ('pending', 'paused')`
       ).run(contact.id, normalizedPhone);
     } else {
-      db.prepare(
+      await db.prepare(
         `INSERT INTO contacts (name, phone, opt_in_status, blacklisted, blacklist_reason, opt_out_at)
          VALUES (?, ?, 'opted_out', 1, 'Inbound opt-out keyword', datetime('now'))`
       ).run(`User ${normalizedPhone.slice(-4)}`, normalizedPhone);
     }
 
-    logActivity('safety', 'opt_out', `Contact ${normalizedPhone} opted out via "${normalizedBody}" and was blacklisted`, {
+    await logActivity('safety', 'opt_out', `Contact ${normalizedPhone} opted out via "${normalizedBody}" and was blacklisted`, {
       phone: normalizedPhone
     });
     return { action: 'opted_out', phone: normalizedPhone };
   }
 
   if (OPT_IN_KEYWORDS.has(normalizedBody)) {
-    const contact = db.prepare('SELECT * FROM contacts WHERE phone = ?').get(normalizedPhone);
+    const contact = await db.prepare('SELECT * FROM contacts WHERE phone = ?').get(normalizedPhone);
     if (contact && contact.blacklisted === 0) {
-      db.prepare(
+      await db.prepare(
         `UPDATE contacts
          SET opt_in_status = 'opted_in',
              opt_in_source = 'whatsapp_inbound_keyword',
@@ -496,17 +508,17 @@ function handleInboundOptKeywords(phone, body) {
              updated_at = datetime('now')
          WHERE id = ?`
       ).run(contact.id);
-      logActivity('info', 'opt_in', `Contact ${normalizedPhone} confirmed opt-in via WhatsApp`, {
+      await logActivity('info', 'opt_in', `Contact ${normalizedPhone} confirmed opt-in via WhatsApp`, {
         phone: normalizedPhone
       });
       return { action: 'opted_in', phone: normalizedPhone };
     }
     if (!contact) {
-      db.prepare(
+      await db.prepare(
         `INSERT INTO contacts (name, phone, opt_in_status, opt_in_source, opt_in_at)
          VALUES (?, ?, 'opted_in', 'whatsapp_inbound_keyword', datetime('now'))`
       ).run(`Customer ${normalizedPhone.slice(-4)}`, normalizedPhone);
-      logActivity('info', 'opt_in', `New contact ${normalizedPhone} opted in via START/SUBSCRIBE keyword`, {
+      await logActivity('info', 'opt_in', `New contact ${normalizedPhone} opted in via START/SUBSCRIBE keyword`, {
         phone: normalizedPhone
       });
       return { action: 'opted_in', phone: normalizedPhone };
@@ -516,12 +528,12 @@ function handleInboundOptKeywords(phone, body) {
   return { action: null };
 }
 
-function getSafetyOverview() {
+async function getSafetyOverview() {
   const db = getDb();
-  const state = getSafetyState();
-  const limits = getSafetyLimits();
-  const quota = getQuotaUsage();
-  const incidents = db
+  const state = await getSafetyState();
+  const limits = await getSafetyLimits();
+  const quota = await getQuotaUsage();
+  const incidents = await db
     .prepare('SELECT * FROM safety_incidents ORDER BY id DESC LIMIT 30')
     .all();
 

@@ -1,7 +1,7 @@
 const express = require('express');
 const { z } = require('zod');
 const { parse } = require('csv-parse/sync');
-const { getDb, runTransaction, getSetting, setSetting } = require('../db/database');
+const { getDb, runTransaction, getSetting, setSetting } = require('../db/postgres');
 const { requireAuth, requireAuthOrApiKey } = require('../middleware/auth');
 const { csvUpload } = require('../middleware/upload');
 const automationService = require('../services/automationService');
@@ -20,11 +20,11 @@ const ruleSchema = z.object({
   is_active: z.boolean().default(true)
 });
 
-router.get('/', requireAuth, (_req, res) => {
+router.get('/', requireAuth, async (_req, res) => {
   const db = getDb();
-  const rules = db
+  const rules = (await db
     .prepare('SELECT * FROM automation_rules ORDER BY id DESC')
-    .all()
+    .all())
     .map((r) => {
       let keywords = [];
       try {
@@ -36,14 +36,14 @@ router.get('/', requireAuth, (_req, res) => {
     });
 
   res.json({
-    welcome: getSetting('automation_welcome'),
-    businessHours: getSetting('automation_business_hours'),
-    inboundPolicy: getSetting('automation_inbound_policy'),
+    welcome: await getSetting('automation_welcome'),
+    businessHours: await getSetting('automation_business_hours'),
+    inboundPolicy: await getSetting('automation_inbound_policy'),
     rules
   });
 });
 
-router.put('/settings', requireAuth, (req, res) => {
+router.put('/settings', requireAuth, async (req, res) => {
   const schema = z.object({
     welcome: z
       .object({
@@ -75,24 +75,24 @@ router.put('/settings', requireAuth, (req, res) => {
   }
 
   if (parsed.data.welcome) {
-    setSetting('automation_welcome', parsed.data.welcome);
+    await setSetting('automation_welcome', parsed.data.welcome);
   }
   if (parsed.data.businessHours) {
-    setSetting('automation_business_hours', parsed.data.businessHours);
+    await setSetting('automation_business_hours', parsed.data.businessHours);
   }
   if (parsed.data.inboundPolicy) {
-    setSetting('automation_inbound_policy', parsed.data.inboundPolicy);
+    await setSetting('automation_inbound_policy', parsed.data.inboundPolicy);
   }
 
-  logActivity('info', 'automation', 'Updated welcome / business-hours / inbound-reply settings');
+  await logActivity('info', 'automation', 'Updated welcome / business-hours / inbound-reply settings');
   res.json({
-    welcome: getSetting('automation_welcome'),
-    businessHours: getSetting('automation_business_hours'),
-    inboundPolicy: getSetting('automation_inbound_policy')
+    welcome: await getSetting('automation_welcome'),
+    businessHours: await getSetting('automation_business_hours'),
+    inboundPolicy: await getSetting('automation_inbound_policy')
   });
 });
 
-router.post('/rules', requireAuth, (req, res) => {
+router.post('/rules', requireAuth, async (req, res) => {
   const parsed = ruleSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid rule payload', details: parsed.error.flatten() });
@@ -100,7 +100,7 @@ router.post('/rules', requireAuth, (req, res) => {
 
   const d = parsed.data;
   const db = getDb();
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO automation_rules (
         name, trigger_type, keywords, match_mode, response_template, template_id, cooldown_minutes, is_active
@@ -117,13 +117,13 @@ router.post('/rules', requireAuth, (req, res) => {
       d.is_active ? 1 : 0
     );
 
-  const rule = db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(info.lastInsertRowid);
+  const rule = await db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(info.lastInsertRowid);
   rule.keywords = JSON.parse(rule.keywords);
   rule.is_active = Boolean(rule.is_active);
   res.status(201).json({ rule });
 });
 
-router.post('/rules/import-csv', requireAuth, csvUpload.single('file'), (req, res) => {
+router.post('/rules/import-csv', requireAuth, csvUpload.single('file'), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'CSV file is required' });
   }
@@ -144,7 +144,7 @@ router.post('/rules/import-csv', requireAuth, csvUpload.single('file'), (req, re
   let imported = 0;
   let skippedInvalid = 0;
 
-  runTransaction(() => {
+  await runTransaction(async () => {
     const stmt = db.prepare(
       `INSERT INTO automation_rules (
         name, trigger_type, keywords, match_mode, response_template, cooldown_minutes, is_active
@@ -183,7 +183,7 @@ router.post('/rules/import-csv', requireAuth, csvUpload.single('file'), (req, re
       }
 
       const d = parsed.data;
-      stmt.run(
+      await stmt.run(
         d.name,
         d.trigger_type,
         JSON.stringify(d.keywords),
@@ -196,20 +196,20 @@ router.post('/rules/import-csv', requireAuth, csvUpload.single('file'), (req, re
     }
   });
 
-  logActivity('info', 'automation', `Imported ${imported} automation rule(s) via CSV (${skippedInvalid} invalid skipped)`);
+  await logActivity('info', 'automation', `Imported ${imported} automation rule(s) via CSV (${skippedInvalid} invalid skipped)`);
   res.json({ imported, skippedInvalid, totalRows: records.length });
 });
 
-router.put('/rules/:id', requireAuth, (req, res) => {
+router.put('/rules/:id', requireAuth, async (req, res) => {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(req.params.id);
+  const existing = await db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Automation rule not found' });
 
   const parsed = ruleSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid rule update' });
 
   const d = parsed.data;
-  db.prepare(
+  await db.prepare(
     `UPDATE automation_rules
      SET name = ?,
          trigger_type = ?,
@@ -233,21 +233,21 @@ router.put('/rules/:id', requireAuth, (req, res) => {
     existing.id
   );
 
-  const rule = db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(existing.id);
+  const rule = await db.prepare('SELECT * FROM automation_rules WHERE id = ?').get(existing.id);
   rule.keywords = JSON.parse(rule.keywords);
   rule.is_active = Boolean(rule.is_active);
   res.json({ rule });
 });
 
-router.delete('/rules/:id', requireAuth, (req, res) => {
-  const info = getDb().prepare('DELETE FROM automation_rules WHERE id = ?').run(req.params.id);
+router.delete('/rules/:id', requireAuth, async (req, res) => {
+  const info = await getDb().prepare('DELETE FROM automation_rules WHERE id = ?').run(req.params.id);
   if (info.changes === 0) return res.status(404).json({ error: 'Rule not found' });
   res.json({ ok: true });
 });
 
 // Transactional automation triggers (Order Confirmation, Appointment Reminder, Support Reply)
 // Can be called from Dashboard OR authenticated webhook with x-api-key
-router.post('/trigger/:type', requireAuthOrApiKey, (req, res) => {
+router.post('/trigger/:type', requireAuthOrApiKey, async (req, res) => {
   const allowedTypes = ['order_confirmation', 'appointment_reminder', 'support'];
   const type = req.params.type;
   if (!allowedTypes.includes(type)) {
@@ -260,7 +260,7 @@ router.post('/trigger/:type', requireAuthOrApiKey, (req, res) => {
     templateId: z.coerce.number().int().positive().optional(),
     customBody: z.string().trim().optional(),
     scheduledAt: z.string().optional().nullable(),
-    variables: z.record(z.union([z.string(), z.number()])).optional().default({})
+    variables: z.record(z.string(), z.union([z.string(), z.number()])).optional().default({})
   });
 
   const parsed = schema.safeParse(req.body);
@@ -273,7 +273,7 @@ router.post('/trigger/:type', requireAuthOrApiKey, (req, res) => {
       ? new Date(parsed.data.scheduledAt).toISOString().replace('T', ' ').slice(0, 19)
       : null;
 
-    const result = automationService.triggerTransactionalMessage({
+    const result = await automationService.triggerTransactionalMessage({
       contactId: parsed.data.contactId,
       phone: parsed.data.phone,
       type,

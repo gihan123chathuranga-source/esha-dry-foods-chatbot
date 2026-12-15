@@ -200,10 +200,15 @@ export default function OverviewPage() {
             {whatsappStatus?.status !== 'ready' && (
               <button
                 onClick={handleConnect}
-                className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition"
+                disabled={
+                  !whatsappStatus ||
+                  whatsappStatus.status === 'service_unavailable' ||
+                  whatsappStatus.status === 'not_configured'
+                }
+                className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition"
               >
                 <QrCode className="w-3.5 h-3.5" />
-                Connect / QR
+                {whatsappStatus?.status === 'service_unavailable' ? 'QR service unavailable' : 'Connect / QR'}
               </button>
             )}
             <Link

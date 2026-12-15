@@ -1,11 +1,12 @@
 const express = require('express');
 const { z } = require('zod');
-const { getDb } = require('../db/database');
+const { getDb } = require('../db/postgres');
 const { requireAuth } = require('../middleware/auth');
 const { mediaUpload, inferMediaType } = require('../middleware/upload');
 const queueService = require('../services/queueService');
 const safetyService = require('../services/safetyService');
 const { logActivity } = require('../services/activityService');
+const { storeUploadedFile } = require('../services/objectStorageService');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -20,10 +21,10 @@ const campaignSchema = z.object({
   startImmediately: z.boolean().optional().default(true)
 });
 
-router.get('/', (_req, res) => {
-  const campaigns = getDb()
+router.get('/', async (_req, res) => {
+  const campaigns = (await getDb()
     .prepare('SELECT * FROM campaigns ORDER BY id DESC LIMIT 100')
-    .all()
+    .all())
     .map((c) => {
       let targetIds = [];
       try {
@@ -36,7 +37,7 @@ router.get('/', (_req, res) => {
   res.json({ campaigns });
 });
 
-router.post('/', mediaUpload.single('media'), (req, res) => {
+router.post('/', mediaUpload.single('media'), async (req, res) => {
   let bodyData = { ...req.body };
   if (typeof bodyData.targetIds === 'string') {
     try {
@@ -63,10 +64,10 @@ router.post('/', mediaUpload.single('media'), (req, res) => {
 
   if (req.file) {
     mediaType = inferMediaType(req.file.mimetype);
-    mediaPath = req.file.path;
+    mediaPath = await storeUploadedFile(req.file);
     mediaFilename = req.file.originalname;
   } else if (data.templateId) {
-    const tpl = db.prepare('SELECT * FROM templates WHERE id = ?').get(data.templateId);
+    const tpl = await db.prepare('SELECT * FROM templates WHERE id = ?').get(data.templateId);
     if (tpl && tpl.media_type !== 'none') {
       mediaType = tpl.media_type;
       mediaPath = tpl.media_path;
@@ -78,7 +79,7 @@ router.post('/', mediaUpload.single('media'), (req, res) => {
     ? new Date(data.scheduledAt).toISOString().replace('T', ' ').slice(0, 19)
     : null;
 
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO campaigns (
         name, template_id, message_body, media_type, media_path, media_filename,
@@ -102,50 +103,50 @@ router.post('/', mediaUpload.single('media'), (req, res) => {
 
   if (data.startImmediately) {
     try {
-      const enqueueResult = queueService.enqueueCampaign(campaignId);
-      const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
+      const enqueueResult = await queueService.enqueueCampaign(campaignId);
+      const campaign = await db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
       return res.status(201).json({ campaign, enqueueResult });
     } catch (err) {
-      db.prepare('DELETE FROM campaigns WHERE id = ?').run(campaignId);
+      await db.prepare('DELETE FROM campaigns WHERE id = ?').run(campaignId);
       return res.status(err.statusCode || 400).json({ error: err.message });
     }
   }
 
-  const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
+  const campaign = await db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
   res.status(201).json({ campaign });
 });
 
-router.post('/:id/start', (req, res) => {
+router.post('/:id/start', async (req, res) => {
   try {
-    const result = queueService.enqueueCampaign(Number(req.params.id));
-    const campaign = getDb().prepare('SELECT * FROM campaigns WHERE id = ?').get(req.params.id);
+    const result = await queueService.enqueueCampaign(Number(req.params.id));
+    const campaign = await getDb().prepare('SELECT * FROM campaigns WHERE id = ?').get(req.params.id);
     res.json({ campaign, enqueueResult: result });
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
 });
 
-router.post('/:id/pause', (req, res) => {
+router.post('/:id/pause', async (req, res) => {
   const db = getDb();
   const id = Number(req.params.id);
-  db.prepare(`UPDATE campaigns SET status = 'paused' WHERE id = ? AND status IN ('running', 'scheduled')`).run(id);
-  db.prepare(
+  await db.prepare(`UPDATE campaigns SET status = 'paused' WHERE id = ? AND status IN ('running', 'scheduled')`).run(id);
+  await db.prepare(
     `UPDATE message_queue SET status = 'paused', updated_at = datetime('now') WHERE campaign_id = ? AND status = 'pending'`
   ).run(id);
-  logActivity('warn', 'campaign', `Paused campaign #${id}`);
+  await logActivity('warn', 'campaign', `Paused campaign #${id}`);
   queueService.notifyQueueUpdated();
   res.json({ ok: true });
 });
 
-router.post('/:id/resume', (req, res) => {
+router.post('/:id/resume', async (req, res) => {
   const db = getDb();
   const id = Number(req.params.id);
-  const state = safetyService.getSafetyState();
+  const state = await safetyService.getSafetyState();
   if (state.is_halted) {
     return res.status(409).json({ error: 'Cannot resume while safety halt is active. Resolve safety incident first.' });
   }
 
-  const otherRunning = db
+  const otherRunning = await db
     .prepare(`SELECT id, name FROM campaigns WHERE status = 'running' AND id != ? LIMIT 1`)
     .get(id);
   if (otherRunning) {
@@ -154,25 +155,25 @@ router.post('/:id/resume', (req, res) => {
     });
   }
 
-  db.prepare(`UPDATE campaigns SET status = 'running' WHERE id = ? AND status = 'paused'`).run(id);
-  db.prepare(
+  await db.prepare(`UPDATE campaigns SET status = 'running' WHERE id = ? AND status = 'paused'`).run(id);
+  await db.prepare(
     `UPDATE message_queue SET status = 'pending', updated_at = datetime('now') WHERE campaign_id = ? AND status = 'paused'`
   ).run(id);
-  logActivity('info', 'campaign', `Resumed campaign #${id}`);
+  await logActivity('info', 'campaign', `Resumed campaign #${id}`);
   queueService.notifyQueueUpdated();
   res.json({ ok: true });
 });
 
-router.post('/:id/cancel', (req, res) => {
+router.post('/:id/cancel', async (req, res) => {
   const db = getDb();
   const id = Number(req.params.id);
-  db.prepare(
+  await db.prepare(
     `UPDATE campaigns SET status = 'cancelled', completed_at = datetime('now') WHERE id = ? AND status IN ('draft', 'scheduled', 'running', 'paused', 'halted_safety')`
   ).run(id);
-  db.prepare(
+  await db.prepare(
     `UPDATE message_queue SET status = 'cancelled', updated_at = datetime('now') WHERE campaign_id = ? AND status IN ('pending', 'paused')`
   ).run(id);
-  logActivity('warn', 'campaign', `Cancelled campaign #${id}`);
+  await logActivity('warn', 'campaign', `Cancelled campaign #${id}`);
   queueService.notifyQueueUpdated();
   res.json({ ok: true });
 });

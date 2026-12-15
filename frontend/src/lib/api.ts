@@ -1,5 +1,6 @@
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+export const API_BASE = '';
+export const REALTIME_BASE =
+  process.env.NEXT_PUBLIC_REALTIME_URL || process.env.NEXT_PUBLIC_API_URL || '';
 
 const TOKEN_KEY = 'wa_system_jwt';
 
@@ -58,6 +59,36 @@ export async function apiFetch<T = any>(
   }
 
   return data as T;
+}
+
+export async function uploadMediaAsset(file: File) {
+  const { asset, uploadUrl, headers } = await apiFetch<{
+    asset: { id: number; filename: string; mime_type: string; size_bytes: number };
+    uploadUrl: string;
+    headers: Record<string, string>;
+  }>('/api/media/presign', {
+    method: 'POST',
+    body: JSON.stringify({
+      filename: file.name,
+      mimeType: file.type,
+      sizeBytes: file.size
+    })
+  });
+
+  const uploaded = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers,
+    body: file
+  });
+  if (!uploaded.ok) {
+    throw new Error(`Secure media upload failed (${uploaded.status}).`);
+  }
+
+  await apiFetch('/api/media/complete', {
+    method: 'POST',
+    body: JSON.stringify({ assetId: asset.id })
+  });
+  return asset;
 }
 
 export async function downloadProtectedFile(path: string, filename: string) {

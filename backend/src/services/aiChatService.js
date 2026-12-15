@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const { GoogleGenAI } = require('@google/genai');
 const config = require('../config/env');
-const { getDb, runTransaction } = require('../db/database');
+const { getDb, runTransaction } = require('../db/postgres');
 
 const HISTORY_LIMIT = 20;
 const RETENTION_DAYS = 30;
@@ -39,7 +39,7 @@ function getConversationKey(ownerKey) {
   return crypto.createHash('sha256').update(String(ownerKey)).digest('hex');
 }
 
-function retrieveBusinessKnowledge(query) {
+async function retrieveBusinessKnowledge(query) {
   const db = getDb();
   const searchQuery = [String(query || '')];
   if (/\b(products?|categories|recommend|suggest|sell|offer)\b/i.test(query)) {
@@ -53,15 +53,17 @@ function retrieveBusinessKnowledge(query) {
   }
   const normalizedQuery = searchQuery.join(' ').toLowerCase();
   const queryTokens = new Set(tokenize(normalizedQuery).filter((token) => !STOP_WORDS.has(token)));
-  const records = [
-    ...db.prepare(
+  const ruleRecords = await db.prepare(
       `SELECT name, keywords, response_template AS content
        FROM automation_rules WHERE is_active = 1`
-    ).all().map((row) => ({ ...row, source: 'customer support rule' })),
-    ...db.prepare(
+    ).all();
+  const templateRecords = await db.prepare(
       `SELECT name, category, content
        FROM templates`
-    ).all().map((row) => ({
+    ).all();
+  const records = [
+    ...ruleRecords.map((row) => ({ ...row, source: 'customer support rule' })),
+    ...templateRecords.map((row) => ({
       ...row,
       source: 'message template',
       keywords: row.category
@@ -133,17 +135,18 @@ function enforceConversationRateLimit(conversationKey) {
   }
 }
 
-function getRecentMessages(conversationKey) {
+async function getRecentMessages(conversationKey) {
   const db = getDb();
-  db.prepare(
+  await db.prepare(
     `DELETE FROM assistant_chat_messages
      WHERE created_at < datetime('now', ?)`
   ).run(`-${RETENTION_DAYS} days`);
-  return db.prepare(
+  const rows = await db.prepare(
     `SELECT role, content FROM assistant_chat_messages
      WHERE conversation_key = ?
      ORDER BY id DESC LIMIT ?`
-  ).all(conversationKey, HISTORY_LIMIT).reverse();
+  ).all(conversationKey, HISTORY_LIMIT);
+  return rows.reverse();
 }
 
 function buildSystemInstruction(records) {
@@ -183,8 +186,8 @@ async function generateReply({ ownerKey, message }) {
   try {
     const client = getClient();
     enforceConversationRateLimit(conversationKey);
-    const history = getRecentMessages(conversationKey);
-    const records = retrieveBusinessKnowledge(
+    const history = await getRecentMessages(conversationKey);
+    const records = await retrieveBusinessKnowledge(
       [...history.map((entry) => entry.content), normalizedMessage].join('\n')
     );
 
@@ -207,14 +210,14 @@ async function generateReply({ ownerKey, message }) {
     }
 
     const db = getDb();
-    runTransaction(() => {
+    await runTransaction(async () => {
       const insert = db.prepare(
         `INSERT INTO assistant_chat_messages (conversation_key, role, content)
          VALUES (?, ?, ?)`
       );
-      insert.run(conversationKey, 'user', normalizedMessage);
-      insert.run(conversationKey, 'assistant', reply.slice(0, 4000));
-      db.prepare(
+      await insert.run(conversationKey, 'user', normalizedMessage);
+      await insert.run(conversationKey, 'assistant', reply.slice(0, 4000));
+      await db.prepare(
         `DELETE FROM assistant_chat_messages
          WHERE conversation_key = ? AND id NOT IN (
            SELECT id FROM assistant_chat_messages
@@ -229,7 +232,7 @@ async function generateReply({ ownerKey, message }) {
   }
 }
 
-function getConversationHistory(ownerKey) {
+async function getConversationHistory(ownerKey) {
   const conversationKey = getConversationKey(ownerKey);
   return getRecentMessages(conversationKey);
 }

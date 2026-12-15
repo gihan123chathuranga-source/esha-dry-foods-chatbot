@@ -47,6 +47,7 @@ export default function AutomationsPage() {
   const [inboundPolicy, setInboundPolicy] = useState({
     reply_to_unregistered_inbound: false
   });
+  const [aiSettings, setAiSettings] = useState({ enabled: false });
   const [rules, setRules] = useState<AutomationRule[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
 
@@ -78,12 +79,13 @@ export default function AutomationsPage() {
   const loadAll = useCallback(async () => {
     try {
       const [aRes, cRes] = await Promise.all([
-        apiFetch<{ welcome: any; businessHours: any; inboundPolicy: any; rules: AutomationRule[] }>('/api/automations'),
+        apiFetch<{ welcome: any; businessHours: any; inboundPolicy: any; ai?: { enabled: boolean }; rules: AutomationRule[] }>('/api/automations'),
         apiFetch<{ contacts: Contact[] }>('/api/contacts?status=opted_in&limit=200')
       ]);
       if (aRes.welcome) setWelcome(aRes.welcome);
       if (aRes.businessHours) setBh(aRes.businessHours);
       if (aRes.inboundPolicy) setInboundPolicy(aRes.inboundPolicy);
+      if (aRes.ai) setAiSettings(aRes.ai);
       setRules(aRes.rules);
       setContacts(cRes.contacts);
     } catch (err: any) {
@@ -102,7 +104,7 @@ export default function AutomationsPage() {
     try {
       await apiFetch('/api/automations/settings', {
         method: 'PUT',
-        body: JSON.stringify({ welcome, businessHours: bh, inboundPolicy })
+        body: JSON.stringify({ welcome, businessHours: bh, inboundPolicy, ai: aiSettings })
       });
       setFeedback('Automation settings saved.');
     } catch (err: any) {
@@ -363,7 +365,18 @@ export default function AutomationsPage() {
               </label>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              When enabled, customers who message you first can receive Welcome, Business Hours, or Keyword auto-replies without being pre-saved in Contacts. They remain <code>pending</code> (never added to outbound campaigns), still respect cooldowns, quotas, and <code>STOP</code> opt-out. For 250–300+ messages/day, use the official WhatsApp Business Cloud API.
+              When enabled, customers who message you first can receive Welcome, Business Hours, or Keyword auto-replies without being pre-saved in Contacts. They remain <code>pending</code> (never added to outbound campaigns), still respect cooldowns, quotas, and <code>STOP</code> opt-out. QR-only sending is not available until the separate Web.js adapter is implemented.
+            </p>
+            <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={aiSettings.enabled}
+                onChange={(e) => setAiSettings({ enabled: e.target.checked })}
+              />
+              Use Gemini for inbound questions when no automation rule replies
+            </label>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Requires the Gemini key and a running persistent worker. Replies follow consent, opt-out, and safety checks.
             </p>
           </div>
 

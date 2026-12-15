@@ -1,27 +1,19 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
 const { once } = require('node:events');
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-ai-test-'));
 process.env.NODE_ENV = 'test';
-process.env.DB_PATH = path.join(tmpDir, 'test.db');
-process.env.BACKUP_DIR = path.join(tmpDir, 'backups');
-process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-process.env.LOG_DIR = path.join(tmpDir, 'logs');
-process.env.WHATSAPP_DATA_DIR = path.join(tmpDir, 'wa-auth');
-
+const { createPostgresTestDatabase } = require('./helpers/postgres');
 const config = require('../src/config/env');
 config.geminiApiKey = '';
-const { initDatabase, getDb, closeDatabase } = require('../src/db/database');
+config.jwtSecret = 'test-jwt-secret-for-isolated-postgres-tests';
+const { getDb, closeDatabase } = require('../src/db/postgres');
 const aiChatService = require('../src/services/aiChatService');
 
 describe('Gemini customer service chat', () => {
-  before(() => {
-    initDatabase(process.env.DB_PATH);
-    getDb().prepare(
+  before(async () => {
+    await createPostgresTestDatabase();
+    await getDb().prepare(
       `INSERT INTO automation_rules
        (name, trigger_type, keywords, response_template, is_active)
        VALUES (?, 'keyword', ?, ?, 1)`
@@ -32,17 +24,16 @@ describe('Gemini customer service chat', () => {
     );
   });
 
-  after(() => {
+  after(async () => {
     aiChatService.setGeminiClientForTests(null);
-    closeDatabase();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await closeDatabase();
   });
 
-  it('retrieves relevant existing prices without returning unrelated business records', () => {
-    const records = aiChatService.retrieveBusinessKnowledge('I want dried mango');
+  it('retrieves relevant existing prices without returning unrelated business records', async () => {
+    const records = await aiChatService.retrieveBusinessKnowledge('I want dried mango');
     assert.ok(records.some((record) => record.name === 'Dried Mango Prices'));
     assert.ok(records.every((record) => !record.content.includes('Order Confirmation')));
-    assert.deepEqual(aiChatService.retrieveBusinessKnowledge('What is the price?'), []);
+    assert.deepEqual(await aiChatService.retrieveBusinessKnowledge('What is the price?'), []);
   });
 
   it('keeps bounded conversational context isolated by conversation owner', async () => {
@@ -75,8 +66,8 @@ describe('Gemini customer service chat', () => {
     assert.match(requests[1].input, /I need dried mango/);
     assert.match(requests[1].system_instruction, /Dried Mango Prices/);
     assert.doesNotMatch(requests[2].input, /I need dried mango/);
-    assert.equal(aiChatService.getConversationHistory('whatsapp:customer-one').length, 4);
-    assert.equal(aiChatService.getConversationHistory('whatsapp:customer-two').length, 2);
+    assert.equal((await aiChatService.getConversationHistory('whatsapp:customer-one')).length, 4);
+    assert.equal((await aiChatService.getConversationHistory('whatsapp:customer-two')).length, 2);
     assert.equal(requests[0].store, false);
   });
 
@@ -92,13 +83,13 @@ describe('Gemini customer service chat', () => {
       }),
       (error) => error.statusCode === 502
     );
-    assert.deepEqual(aiChatService.getConversationHistory('dashboard:test-failure'), []);
+    assert.deepEqual(await aiChatService.getConversationHistory('dashboard:test-failure'), []);
   });
 
   it('uses the AI assistant for consented WhatsApp inquiries without changing opt-out safeguards', async () => {
     const db = getDb();
     const phone = '94770000111';
-    db.prepare(
+    await db.prepare(
       `INSERT INTO contacts (name, phone, opt_in_status, blacklisted)
        VALUES ('AI Test Customer', ?, 'opted_in', 0)`
     ).run(phone);
@@ -119,27 +110,27 @@ describe('Gemini customer service chat', () => {
       config.geminiApiKey = '';
     }
 
-    const queued = db.prepare(
+    const queued = await db.prepare(
       `SELECT body FROM message_queue WHERE recipient_phone = ? AND message_type = 'auto_reply'`
     ).get(phone);
     assert.equal(queued.body, 'The 50g dried mango pack is Rs. 450.');
-    assert.equal(aiChatService.getConversationHistory(`whatsapp:${phone}`).length, 2);
+    assert.equal((await aiChatService.getConversationHistory(`whatsapp:${phone}`)).length, 2);
 
-    db.prepare(
+    await db.prepare(
       `UPDATE contacts SET opt_in_status = 'opted_out', blacklisted = 1 WHERE phone = ?`
     ).run(phone);
-    const before = db.prepare(
+    const before = await db.prepare(
       `SELECT COUNT(*) AS count FROM message_queue WHERE recipient_phone = ?`
-    ).get(phone).count;
-    require('../src/services/automationService').handleInboundMessage({
+    ).get(phone);
+    await require('../src/services/automationService').handleInboundMessage({
       id: 'ai-inbound-opt-out-test',
       from: phone,
       body: 'How much is dried mango?'
     });
-    const after = db.prepare(
+    const after = await db.prepare(
       `SELECT COUNT(*) AS count FROM message_queue WHERE recipient_phone = ?`
-    ).get(phone).count;
-    assert.equal(after, before);
+    ).get(phone);
+    assert.equal(after.count, before.count);
   });
 
   it('protects the AI endpoint and rejects invalid conversation IDs and payloads', async () => {
@@ -152,10 +143,10 @@ describe('Gemini customer service chat', () => {
       const unauthorized = await fetch(`${baseUrl}/api/ai/status`);
       assert.equal(unauthorized.status, 401);
 
-      getDb().prepare(
+      await getDb().prepare(
         'INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)'
       ).run('ai-test-admin', 'ai-test@example.com', 'not-used', 'admin');
-      const user = getDb().prepare('SELECT id, username, role FROM users WHERE username = ?').get('ai-test-admin');
+      const user = await getDb().prepare('SELECT id, username, role FROM users WHERE username = ?').get('ai-test-admin');
       const { signToken } = require('../src/middleware/auth');
       const headers = {
         Authorization: `Bearer ${signToken(user)}`,

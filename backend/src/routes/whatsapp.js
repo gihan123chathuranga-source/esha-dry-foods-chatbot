@@ -13,9 +13,7 @@ router.get('/status', (_req, res) => {
 router.post('/connect', requireAdmin, async (_req, res) => {
   try {
     const provider = getWhatsAppProvider();
-    // Kick off initialize asynchronously if not already active so HTTP responds fast
-    provider.initialize().catch(() => {});
-    res.json(provider.getStatus());
+    res.json(await provider.initialize());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

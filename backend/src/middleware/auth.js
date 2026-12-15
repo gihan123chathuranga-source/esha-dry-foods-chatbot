@@ -1,6 +1,7 @@
+const crypto = require('node:crypto');
 const jwt = require('jsonwebtoken');
 const config = require('../config/env');
-const { getDb } = require('../db/database');
+const { getDb } = require('../db/postgres');
 
 function signToken(user) {
   return jwt.sign(
@@ -14,7 +15,7 @@ function signToken(user) {
   );
 }
 
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 
@@ -22,9 +23,15 @@ function requireAuth(req, res, next) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
+  let payload;
   try {
-    const payload = jwt.verify(token, config.jwtSecret);
-    const user = getDb()
+    payload = jwt.verify(token, config.jwtSecret);
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired session token' });
+  }
+
+  try {
+    const user = await getDb()
       .prepare('SELECT id, username, email, role, created_at, last_login_at FROM users WHERE id = ?')
       .get(payload.sub);
 
@@ -32,9 +39,9 @@ function requireAuth(req, res, next) {
       return res.status(401).json({ error: 'User account no longer exists' });
     }
     req.user = user;
-    next();
-  } catch {
-    return res.status(401).json({ error: 'Invalid or expired session token' });
+    return next();
+  } catch (error) {
+    return next(error);
   }
 }
 
@@ -49,9 +56,16 @@ function requireAdmin(req, res, next) {
  * Allows either an authenticated JWT user OR a valid API_WEBHOOK_KEY header (x-api-key)
  * for external order/appointment automation triggers.
  */
+function secureEqual(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string') return false;
+  const actualBytes = Buffer.from(actual);
+  const expectedBytes = Buffer.from(expected);
+  return actualBytes.length === expectedBytes.length && crypto.timingSafeEqual(actualBytes, expectedBytes);
+}
+
 function requireAuthOrApiKey(req, res, next) {
   const apiKey = req.headers['x-api-key'];
-  if (apiKey && config.apiWebhookKey && apiKey === config.apiWebhookKey) {
+  if (secureEqual(apiKey, config.apiWebhookKey)) {
     req.user = { id: null, username: 'api-webhook', role: 'admin' };
     return next();
   }

@@ -1,18 +1,8 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-test-'));
 process.env.NODE_ENV = 'test';
-process.env.DB_PATH = path.join(tmpDir, 'test.db');
-process.env.BACKUP_DIR = path.join(tmpDir, 'backups');
-process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-process.env.LOG_DIR = path.join(tmpDir, 'logs');
-process.env.WHATSAPP_DATA_DIR = path.join(tmpDir, 'wa-auth');
-
-const { initDatabase, getDb, closeDatabase } = require('../src/db/database');
+const { createPostgresTestDatabase } = require('./helpers/postgres');
+const { getDb, closeDatabase } = require('../src/db/postgres');
 const config = require('../src/config/env');
 config.geminiApiKey = '';
 const safetyService = require('../src/services/safetyService');
@@ -21,17 +11,29 @@ const automationService = require('../src/services/automationService');
 const backupService = require('../src/services/backupService');
 
 describe('Safety Engine, Queue & Automations', () => {
-  before(() => {
-    initDatabase(process.env.DB_PATH);
+  before(async () => {
+    await createPostgresTestDatabase();
+    await getDb()
+      .prepare(
+        `INSERT INTO templates (name, category, content)
+         VALUES ('Order Confirmation Test', 'order_confirmation', 'Hi {{name}}, order {{order_id}} confirmed.')`
+      )
+      .run();
+    await getDb()
+      .prepare(
+        `INSERT INTO automation_rules
+         (name, trigger_type, keywords, response_template, is_active)
+         VALUES ('Test support rule', 'support', '["help","support"]', 'Support received.', 1)`
+      )
+      .run();
   });
 
-  after(() => {
-    closeDatabase();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  after(async () => {
+    await closeDatabase();
   });
 
-  it('enforces hard safety bounds on limits', () => {
-    const updated = safetyService.updateSafetyLimits({
+  it('enforces hard safety bounds on limits', async () => {
+    const updated = await safetyService.updateSafetyLimits({
       daily_limit: 999999,
       hourly_limit: 500,
       min_interval_seconds: 0,
@@ -43,71 +45,71 @@ describe('Safety Engine, Queue & Automations', () => {
     assert.equal(updated.max_campaign_size, 200);
   });
 
-  it('requires explicit opt-in consent and blocks blacklisted/pending contacts', () => {
+  it('requires explicit opt-in consent and blocks blacklisted/pending contacts', async () => {
     const db = getDb();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO contacts (name, phone, opt_in_status, blacklisted) VALUES (?, ?, ?, ?)`
     ).run('Alice OptedIn', '15551234567', 'opted_in', 0);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO contacts (name, phone, opt_in_status, blacklisted) VALUES (?, ?, ?, ?)`
     ).run('Bob Pending', '15551234568', 'pending', 0);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO contacts (name, phone, opt_in_status, blacklisted) VALUES (?, ?, ?, ?)`
     ).run('Charlie Blacklisted', '15551234569', 'opted_in', 1);
 
-    const r1 = queueService.enqueueMessage({ phone: '15551234567', body: 'Hello {{name}}' });
+    const r1 = await queueService.enqueueMessage({ phone: '15551234567', body: 'Hello {{name}}' });
     assert.equal(r1.queued, true);
     assert.equal(r1.item.body, 'Hello Alice OptedIn');
 
-    const r2 = queueService.enqueueMessage({ phone: '15551234568', body: 'Hello {{name}}' });
+    const r2 = await queueService.enqueueMessage({ phone: '15551234568', body: 'Hello {{name}}' });
     assert.equal(r2.queued, false);
     assert.equal(r2.skipped, true);
 
-    const r3 = queueService.enqueueMessage({ phone: '15551234569', body: 'Hello {{name}}' });
+    const r3 = await queueService.enqueueMessage({ phone: '15551234569', body: 'Hello {{name}}' });
     assert.equal(r3.queued, false);
     assert.equal(r3.skipped, true);
   });
 
-  it('prevents duplicate messages within dedupe window', () => {
-    const dup = queueService.enqueueMessage({ phone: '15551234567', body: 'Hello {{name}}' });
+  it('prevents duplicate messages within dedupe window', async () => {
+    const dup = await queueService.enqueueMessage({ phone: '15551234567', body: 'Hello {{name}}' });
     assert.equal(dup.queued, false);
     assert.match(dup.reason, /Duplicate/i);
   });
 
-  it('handles inbound STOP keyword by blacklisting and cancelling pending queue items', () => {
-    const res = safetyService.handleInboundOptKeywords('15551234567', 'STOP');
+  it('handles inbound STOP keyword by blacklisting and cancelling pending queue items', async () => {
+    const res = await safetyService.handleInboundOptKeywords('15551234567', 'STOP');
     assert.equal(res.action, 'opted_out');
 
-    const contact = getDb().prepare('SELECT * FROM contacts WHERE phone = ?').get('15551234567');
+    const contact = await getDb().prepare('SELECT * FROM contacts WHERE phone = ?').get('15551234567');
     assert.equal(contact.opt_in_status, 'opted_out');
     assert.equal(contact.blacklisted, 1);
 
-    const pending = getDb()
+    const pending = await getDb()
       .prepare(`SELECT COUNT(*) AS cnt FROM message_queue WHERE recipient_phone = '15551234567' AND status = 'pending'`)
-      .get().cnt;
-    assert.equal(pending, 0);
+      .get();
+    assert.equal(pending.cnt, 0);
   });
 
-  it('triggers safety halt on restriction errors and requires admin resolution notes', () => {
-    const res = safetyService.recordSendFailure('WhatsApp account temporarily blocked / spam');
+  it('triggers safety halt on restriction errors and requires admin resolution notes', async () => {
+    const res = await safetyService.recordSendFailure('WhatsApp account temporarily blocked / spam');
     assert.equal(res.halted, true);
 
-    const state = safetyService.getSafetyState();
+    const state = await safetyService.getSafetyState();
     assert.equal(state.is_halted, 1);
 
-    assert.throws(() => safetyService.resolveSafetyHalt(null, 'ok', true), /minimum 5 characters/i);
+    await assert.rejects(() => safetyService.resolveSafetyHalt(null, 'ok', true), /minimum 5 characters/i);
 
-    const resolved = safetyService.resolveSafetyHalt(null, 'Reviewed incident and confirmed template compliance', false);
+    const resolved = await safetyService.resolveSafetyHalt(null, 'Reviewed incident and confirmed template compliance', false);
     assert.equal(resolved.is_halted, 0);
   });
 
-  it('triggers transactional order confirmation for opted-in contact', () => {
+  it('triggers transactional order confirmation for opted-in contact', async () => {
     const db = getDb();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO contacts (name, phone, opt_in_status, blacklisted) VALUES (?, ?, 'opted_in', 0)`
     ).run('Diana Buyer', '15559876543');
 
-    const res = automationService.triggerTransactionalMessage({
+    const res = await automationService.triggerTransactionalMessage({
       phone: '15559876543',
       type: 'order_confirmation',
       variables: { order_id: 'ORD-77', amount: '$49.00', status: 'Confirmed' }
@@ -117,46 +119,44 @@ describe('Safety Engine, Queue & Automations', () => {
     assert.match(res.item.body, /ORD-77/);
   });
 
-  it('creates SQLite backup snapshot cleanly', () => {
-    const backup = backupService.createBackup('test');
-    assert.ok(backup.filename.endsWith('.db'));
-    assert.ok(backup.sizeBytes > 0);
+  it('refuses to create a backup without PostgreSQL connection configuration', async () => {
+    await assert.rejects(() => backupService.createBackup('test'), /DATABASE_URL is required/);
   });
 
-  it('allows inbound inquiry auto-reply only when toggle enabled, while keeping outbound campaigns blocked', () => {
-    const { setSetting } = require('../src/db/database');
+  it('allows inbound inquiry auto-reply only when toggle enabled, while keeping outbound campaigns blocked', async () => {
+    const { setSetting } = require('../src/db/postgres');
     const db = getDb();
 
     // Default: unregistered inbound contact is skipped
-    automationService.handleInboundMessage({ id: 'in-1', from: '94711112222', body: 'help' });
-    let pendingCnt = db
+    await automationService.handleInboundMessage({ id: 'in-1', from: '94711112222', body: 'help' });
+    let pendingCnt = await db
       .prepare(`SELECT COUNT(*) AS cnt FROM message_queue WHERE recipient_phone = '94711112222'`)
-      .get().cnt;
-    assert.equal(pendingCnt, 0);
+      .get();
+    assert.equal(pendingCnt.cnt, 0);
 
     // Enable inbound inquiry auto-reply toggle
-    setSetting('automation_inbound_policy', { reply_to_unregistered_inbound: true });
-    automationService.handleInboundMessage({ id: 'in-2', from: '94711112222', body: 'help' });
+    await setSetting('automation_inbound_policy', { reply_to_unregistered_inbound: true });
+    await automationService.handleInboundMessage({ id: 'in-2', from: '94711112222', body: 'help' });
 
-    const contact = db.prepare(`SELECT * FROM contacts WHERE phone = '94711112222'`).get();
+    const contact = await db.prepare(`SELECT * FROM contacts WHERE phone = '94711112222'`).get();
     assert.equal(contact.opt_in_status, 'pending');
 
-    pendingCnt = db
+    pendingCnt = await db
       .prepare(`SELECT COUNT(*) AS cnt FROM message_queue WHERE recipient_phone = '94711112222' AND message_type = 'auto_reply'`)
-      .get().cnt;
-    assert.equal(pendingCnt, 1);
+      .get();
+    assert.equal(pendingCnt.cnt, 1);
 
     // Outbound manual/campaign send MUST still block this 'pending' contact
-    const manualRes = queueService.enqueueMessage({ phone: '94711112222', messageType: 'manual', body: 'Promo' });
+    const manualRes = await queueService.enqueueMessage({ phone: '94711112222', messageType: 'manual', body: 'Promo' });
     assert.equal(manualRes.queued, false);
     assert.equal(manualRes.skipped, true);
 
     // Opt-out STOP still blocks everything immediately
-    safetyService.handleInboundOptKeywords('94711112222', 'STOP');
-    automationService.handleInboundMessage({ id: 'in-3', from: '94711112222', body: 'help' });
-    const afterStopPending = db
+    await safetyService.handleInboundOptKeywords('94711112222', 'STOP');
+    await automationService.handleInboundMessage({ id: 'in-3', from: '94711112222', body: 'help' });
+    const afterStopPending = await db
       .prepare(`SELECT COUNT(*) AS cnt FROM message_queue WHERE recipient_phone = '94711112222' AND status = 'pending'`)
-      .get().cnt;
-    assert.equal(afterStopPending, 0);
+      .get();
+    assert.equal(afterStopPending.cnt, 0);
   });
 });

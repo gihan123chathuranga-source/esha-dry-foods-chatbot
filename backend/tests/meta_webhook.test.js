@@ -1,32 +1,23 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
 const { once } = require('node:events');
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meta-webhook-test-'));
 process.env.NODE_ENV = 'test';
-process.env.DB_PATH = path.join(tmpDir, 'test.db');
-process.env.BACKUP_DIR = path.join(tmpDir, 'backups');
-process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
-process.env.LOG_DIR = path.join(tmpDir, 'logs');
-process.env.WHATSAPP_DATA_DIR = path.join(tmpDir, 'wa-auth');
-
+const { createPostgresTestDatabase } = require('./helpers/postgres');
 const config = require('../src/config/env');
 config.metaVerifyToken = 'test-verify-token';
 config.metaAppSecret = 'test-meta-app-secret';
 config.whatsappProvider = 'cloud_api';
 config.geminiApiKey = '';
-const { initDatabase, getDb, closeDatabase } = require('../src/db/database');
+const { getDb, closeDatabase } = require('../src/db/postgres');
 
 describe('Meta WhatsApp Cloud API webhooks', () => {
   let server;
   let baseUrl;
 
   before(async () => {
-    initDatabase(process.env.DB_PATH);
+    await createPostgresTestDatabase();
     server = require('../src/server').createApp().listen(0);
     await once(server, 'listening');
     baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -34,8 +25,7 @@ describe('Meta WhatsApp Cloud API webhooks', () => {
 
   after(async () => {
     if (server) await new Promise((resolve) => server.close(resolve));
-    closeDatabase();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await closeDatabase();
   });
 
   it('verifies Meta subscriptions with the configured token and returns the challenge', async () => {
@@ -82,7 +72,7 @@ describe('Meta WhatsApp Cloud API webhooks', () => {
       body
     });
     assert.equal(response.status, 401);
-    assert.equal(getDb().prepare('SELECT COUNT(*) AS count FROM whatsapp_webhook_events').get().count, 0);
+    assert.equal((await getDb().prepare('SELECT COUNT(*) AS count FROM whatsapp_webhook_events').get()).count, 0);
   });
 
   it('records each inbound message once and does not enqueue automated replies', async () => {
@@ -122,7 +112,7 @@ describe('Meta WhatsApp Cloud API webhooks', () => {
     assert.equal(duplicate.status, 200);
     assert.equal((await duplicate.json()).duplicates, 1);
 
-    const history = getDb().prepare(
+    const history = await getDb().prepare(
       `SELECT phone, contact_name, body, whatsapp_message_id
        FROM message_history WHERE whatsapp_message_id = ?`
     ).all('wamid.test-message-001');
@@ -131,7 +121,7 @@ describe('Meta WhatsApp Cloud API webhooks', () => {
     assert.equal(history[0].contact_name, 'Webhook Customer');
     assert.equal(history[0].body, 'Hello from Meta');
     assert.equal(
-      getDb().prepare('SELECT COUNT(*) AS count FROM message_queue').get().count,
+      (await getDb().prepare('SELECT COUNT(*) AS count FROM message_queue').get()).count,
       0
     );
   });

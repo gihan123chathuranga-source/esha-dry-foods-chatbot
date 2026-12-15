@@ -1,4 +1,4 @@
-const { getDb } = require('../db/database');
+const { getDb } = require('../db/postgres');
 const logger = require('../utils/logger');
 
 let ioInstance = null;
@@ -11,17 +11,17 @@ function getSocketIo() {
   return ioInstance;
 }
 
-function logActivity(level, category, message, meta = {}) {
+async function logActivity(level, category, message, meta = {}) {
   const safeLevel = ['info', 'warn', 'error', 'safety'].includes(level) ? level : 'info';
   logger[safeLevel](category, message, meta);
 
   try {
     const db = getDb();
-    const res = db
+    const res = await db
       .prepare('INSERT INTO activity_logs (level, category, message, meta) VALUES (?, ?, ?, ?)')
       .run(safeLevel, category, message, JSON.stringify(meta || {}));
 
-    const entry = db
+    const entry = await db
       .prepare('SELECT id, level, category, message, meta, created_at FROM activity_logs WHERE id = ?')
       .get(res.lastInsertRowid);
 
@@ -31,26 +31,25 @@ function logActivity(level, category, message, meta = {}) {
       } catch {
         entry.meta = {};
       }
-      if (ioInstance) {
-        ioInstance.emit('activity:new', entry);
-      }
+      if (ioInstance) ioInstance.emit('activity:new', entry);
     }
     return entry;
-  } catch {
+  } catch (error) {
+    logger.error('activity', `Failed to persist activity: ${error.message}`);
     return null;
   }
 }
 
-function getRecentActivities(limit = 50, level = null) {
+async function getRecentActivities(limit = 50, level = null) {
   const db = getDb();
   const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
   const rows = level
-    ? db
+    ? await db
         .prepare(
           'SELECT id, level, category, message, meta, created_at FROM activity_logs WHERE level = ? ORDER BY id DESC LIMIT ?'
         )
         .all(level, safeLimit)
-    : db
+    : await db
         .prepare(
           'SELECT id, level, category, message, meta, created_at FROM activity_logs ORDER BY id DESC LIMIT ?'
         )
@@ -67,8 +66,7 @@ function getRecentActivities(limit = 50, level = null) {
 }
 
 function emitStatsUpdate() {
-  if (!ioInstance) return;
-  ioInstance.emit('stats:refresh');
+  if (ioInstance) ioInstance.emit('stats:refresh');
 }
 
 module.exports = {

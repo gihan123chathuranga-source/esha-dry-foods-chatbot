@@ -1,7 +1,7 @@
 const express = require('express');
 const { z } = require('zod');
 const { parse } = require('csv-parse/sync');
-const { getDb, runTransaction } = require('../db/database');
+const { getDb, runTransaction } = require('../db/postgres');
 const { requireAuth } = require('../middleware/auth');
 const { csvUpload } = require('../middleware/upload');
 const { normalizePhone } = require('../utils/phone');
@@ -15,7 +15,7 @@ const contactSchema = z.object({
   phone: z.string().trim().min(7).max(25),
   email: z.string().trim().email().or(z.literal('')).optional().default(''),
   tags: z.array(z.string().trim()).optional().default([]),
-  custom_fields: z.record(z.string()).optional().default({}),
+  custom_fields: z.record(z.string(), z.string()).optional().default({}),
   opt_in_status: z.enum(['opted_in', 'pending', 'opted_out']).optional().default('pending'),
   opt_in_source: z.string().trim().max(120).optional().default('manual_consent'),
   blacklisted: z.boolean().optional().default(false),
@@ -47,7 +47,7 @@ function parseContactRow(row) {
 
 // --- Contacts CRUD ---
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   const db = getDb();
   const { search = '', status = 'all', limit = '100', offset = '0' } = req.query;
 
@@ -55,7 +55,7 @@ router.get('/', (req, res) => {
   const params = [];
 
   if (search) {
-    conditions.push('(name LIKE ? OR phone LIKE ? OR email LIKE ?)');
+    conditions.push('(name ILIKE ? OR phone ILIKE ? OR email ILIKE ?)');
     const q = `%${search}%`;
     params.push(q, q, q);
   }
@@ -70,13 +70,13 @@ router.get('/', (req, res) => {
   const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
   const safeOffset = Math.max(Number(offset) || 0, 0);
 
-  const rows = db
+  const rows = await db
     .prepare(`SELECT * FROM contacts ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
     .all(...params, safeLimit, safeOffset);
 
-  const total = db
+  const total = (await db
     .prepare(`SELECT COUNT(*) AS cnt FROM contacts ${where}`)
-    .get(...params).cnt;
+    .get(...params)).cnt;
 
   res.json({
     contacts: rows.map(parseContactRow),
@@ -84,7 +84,7 @@ router.get('/', (req, res) => {
   });
 });
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   const parsed = contactSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid contact payload', details: parsed.error.flatten() });
@@ -97,7 +97,7 @@ router.post('/', (req, res) => {
   }
 
   const db = getDb();
-  const existing = db.prepare('SELECT id FROM contacts WHERE phone = ?').get(phone);
+  const existing = await db.prepare('SELECT id FROM contacts WHERE phone = ?').get(phone);
   if (existing) {
     return res.status(409).json({ error: `Contact with phone ${phone} already exists` });
   }
@@ -106,7 +106,7 @@ router.post('/', (req, res) => {
   const optInAt = data.opt_in_status === 'opted_in' && !isBlacklisted ? new Date().toISOString() : null;
   const optOutAt = data.opt_in_status === 'opted_out' ? new Date().toISOString() : null;
 
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO contacts (
         name, phone, email, tags, custom_fields, opt_in_status, opt_in_source,
@@ -128,15 +128,15 @@ router.post('/', (req, res) => {
       data.notes || ''
     );
 
-  const created = db.prepare('SELECT * FROM contacts WHERE id = ?').get(info.lastInsertRowid);
-  logActivity('info', 'contacts', `Added contact ${data.name} (${phone}) [${data.opt_in_status}]`);
+  const created = await db.prepare('SELECT * FROM contacts WHERE id = ?').get(info.lastInsertRowid);
+  await logActivity('info', 'contacts', `Added contact ${data.name} (${phone}) [${data.opt_in_status}]`);
   emitStatsUpdate();
   res.status(201).json({ contact: parseContactRow(created) });
 });
 
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM contacts WHERE id = ?').get(req.params.id);
+  const existing = await db.prepare('SELECT * FROM contacts WHERE id = ?').get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Contact not found' });
 
   const parsed = contactSchema.partial().safeParse(req.body);
@@ -163,7 +163,7 @@ router.put('/:id', (req, res) => {
   const optOutAt =
     optStatus === 'opted_out' && !existing.opt_out_at ? new Date().toISOString() : existing.opt_out_at;
 
-  db.prepare(
+  await db.prepare(
     `UPDATE contacts
      SET name = ?,
          phone = ?,
@@ -197,27 +197,27 @@ router.put('/:id', (req, res) => {
 
   // If newly blacklisted or opted_out, cancel pending queue messages immediately
   if (blacklisted === 1 || optStatus === 'opted_out') {
-    db.prepare(
+    await db.prepare(
       `UPDATE message_queue
        SET status = 'cancelled', error_message = 'Contact opted out or blacklisted', updated_at = datetime('now')
        WHERE contact_id = ? AND status IN ('pending', 'paused')`
     ).run(existing.id);
   }
 
-  const updated = db.prepare('SELECT * FROM contacts WHERE id = ?').get(existing.id);
+  const updated = await db.prepare('SELECT * FROM contacts WHERE id = ?').get(existing.id);
   emitStatsUpdate();
   res.json({ contact: parseContactRow(updated) });
 });
 
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   const db = getDb();
-  const info = db.prepare('DELETE FROM contacts WHERE id = ?').run(req.params.id);
+  const info = await db.prepare('DELETE FROM contacts WHERE id = ?').run(req.params.id);
   if (info.changes === 0) return res.status(404).json({ error: 'Contact not found' });
   emitStatsUpdate();
   res.json({ ok: true });
 });
 
-router.post('/import-csv', csvUpload.single('file'), (req, res) => {
+router.post('/import-csv', csvUpload.single('file'), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'CSV file is required' });
   }
@@ -251,7 +251,7 @@ router.post('/import-csv', csvUpload.single('file'), (req, res) => {
   let skippedDuplicate = 0;
   let skippedInvalid = 0;
 
-  runTransaction(() => {
+  await runTransaction(async () => {
     const insertStmt = db.prepare(
       `INSERT INTO contacts (
         name, phone, email, tags, custom_fields, opt_in_status, opt_in_source, opt_in_at
@@ -273,10 +273,10 @@ router.post('/import-csv', csvUpload.single('file'), (req, res) => {
         continue;
       }
 
-      const existing = db.prepare('SELECT id FROM contacts WHERE phone = ?').get(phone);
+      const existing = await db.prepare('SELECT id FROM contacts WHERE phone = ?').get(phone);
       if (existing) {
         skippedDuplicate += 1;
-        if (groupId) addGroupStmt.run(groupId, existing.id);
+        if (groupId) await addGroupStmt.run(groupId, existing.id);
         continue;
       }
 
@@ -320,7 +320,7 @@ router.post('/import-csv', csvUpload.single('file'), (req, res) => {
 
       const optInAt = rowStatus === 'opted_in' ? new Date().toISOString() : null;
 
-      const info = insertStmt.run(
+      const info = await insertStmt.run(
         String(rawName).slice(0, 120),
         phone,
         String(rawEmail || '').slice(0, 150),
@@ -332,22 +332,22 @@ router.post('/import-csv', csvUpload.single('file'), (req, res) => {
       );
 
       if (groupId) {
-        addGroupStmt.run(groupId, info.lastInsertRowid);
+        await addGroupStmt.run(groupId, info.lastInsertRowid);
       }
       imported += 1;
     }
   });
 
-  logActivity('info', 'contacts', `CSV import finished: ${imported} imported, ${skippedDuplicate} duplicate, ${skippedInvalid} invalid`);
+  await logActivity('info', 'contacts', `CSV import finished: ${imported} imported, ${skippedDuplicate} duplicate, ${skippedInvalid} invalid`);
   emitStatsUpdate();
   res.json({ imported, skippedDuplicate, skippedInvalid, totalRows: records.length });
 });
 
 // --- Contact Groups (CRM groups only; NO WhatsApp group member extraction) ---
 
-router.get('/groups/list', (_req, res) => {
+router.get('/groups/list', async (_req, res) => {
   const db = getDb();
-  const groups = db
+  const groups = await db
     .prepare(
       `SELECT g.*,
         COUNT(gm.contact_id) AS member_count,
@@ -362,7 +362,7 @@ router.get('/groups/list', (_req, res) => {
   res.json({ groups });
 });
 
-router.post('/groups', (req, res) => {
+router.post('/groups', async (req, res) => {
   const schema = z.object({
     name: z.string().trim().min(1).max(80),
     description: z.string().trim().max(300).optional().default(''),
@@ -376,30 +376,30 @@ router.post('/groups', (req, res) => {
   const db = getDb();
   try {
     let groupId;
-    runTransaction(() => {
-      const info = db
+    await runTransaction(async () => {
+      const info = await db
         .prepare('INSERT INTO groups (name, description) VALUES (?, ?)')
         .run(parsed.data.name, parsed.data.description);
       groupId = info.lastInsertRowid;
 
       const addStmt = db.prepare('INSERT OR IGNORE INTO group_members (group_id, contact_id) VALUES (?, ?)');
       for (const cid of parsed.data.contactIds) {
-        addStmt.run(groupId, cid);
+        await addStmt.run(groupId, cid);
       }
     });
-    const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
+    const group = await db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
     res.status(201).json({ group });
   } catch (err) {
-    if (String(err.message).includes('UNIQUE')) {
+    if (err.code === '23505') {
       return res.status(409).json({ error: 'A group with that name already exists' });
     }
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/groups/:id/members', (req, res) => {
+router.get('/groups/:id/members', async (req, res) => {
   const db = getDb();
-  const members = db
+  const members = await db
     .prepare(
       `SELECT c.* FROM contacts c
        INNER JOIN group_members gm ON gm.contact_id = c.id
@@ -410,7 +410,7 @@ router.get('/groups/:id/members', (req, res) => {
   res.json({ members: members.map(parseContactRow) });
 });
 
-router.put('/groups/:id/members', (req, res) => {
+router.put('/groups/:id/members', async (req, res) => {
   const schema = z.object({
     contactIds: z.array(z.number().int().positive())
   });
@@ -418,18 +418,18 @@ router.put('/groups/:id/members', (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Invalid contactIds' });
 
   const db = getDb();
-  runTransaction(() => {
-    db.prepare('DELETE FROM group_members WHERE group_id = ?').run(req.params.id);
+  await runTransaction(async () => {
+    await db.prepare('DELETE FROM group_members WHERE group_id = ?').run(req.params.id);
     const ins = db.prepare('INSERT OR IGNORE INTO group_members (group_id, contact_id) VALUES (?, ?)');
     for (const cid of parsed.data.contactIds) {
-      ins.run(req.params.id, cid);
+      await ins.run(req.params.id, cid);
     }
   });
   res.json({ ok: true });
 });
 
-router.delete('/groups/:id', (req, res) => {
-  const info = getDb().prepare('DELETE FROM groups WHERE id = ?').run(req.params.id);
+router.delete('/groups/:id', async (req, res) => {
+  const info = await getDb().prepare('DELETE FROM groups WHERE id = ?').run(req.params.id);
   if (info.changes === 0) return res.status(404).json({ error: 'Group not found' });
   res.json({ ok: true });
 });
